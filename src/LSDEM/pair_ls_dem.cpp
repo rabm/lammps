@@ -121,6 +121,7 @@ PairLSDEM::PairLSDEM(LAMMPS *_lmp) : Pair(_lmp),
 
 PairLSDEM::~PairLSDEM()
 {
+  if (copymode) return;
   if (fix_maxwell && modify->get_fix_by_id(MAXWELL_FIX) == fix_maxwell)
     modify->delete_fix(MAXWELL_FIX);
 
