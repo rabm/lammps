@@ -829,6 +829,9 @@ void CommKokkos::forward_comm_device(Pair *pair, int size)
   if (nmax > max_buf_pair)
     grow_buf_pair(nmax);
 
+  const bool stage = !lmp->kokkos->gpu_aware_flag &&
+      k_buf_recv_pair.view<DeviceType>().data() != k_buf_recv_pair.view_host().data();
+
   for (iswap = 0; iswap < nswap; iswap++) {
 
     // pack buffer
@@ -847,8 +850,7 @@ void CommKokkos::forward_comm_device(Pair *pair, int size)
         buf_send_pair = k_buf_send_pair.view<DeviceType>().data();
         buf_recv_pair = k_buf_recv_pair.view<DeviceType>().data();
       } else {
-        k_buf_send_pair.modify<DeviceType>();
-        k_buf_send_pair.sync_host();
+        copy_message(k_buf_send_pair.view_host(), k_buf_send_pair.view<DeviceType>(), n);
         buf_send_pair = k_buf_send_pair.view_host().data();
         buf_recv_pair = k_buf_recv_pair.view_host().data();
       }
@@ -867,13 +869,14 @@ void CommKokkos::forward_comm_device(Pair *pair, int size)
       }
 
       if (recvnum[iswap]) {
-        MPI_Wait(&request,MPI_STATUS_IGNORE);
+        MPI_Status status;
+        MPI_Wait(&request,stage ? &status : MPI_STATUS_IGNORE);
         DeviceType().fence();
-      }
-
-      if (!lmp->kokkos->gpu_aware_flag) {
-        k_buf_recv_pair.modify_host();
-        k_buf_recv_pair.sync<DeviceType>();
+        if (stage) {
+          int received;
+          MPI_Get_count(&status,MPI_DOUBLE,&received);
+          copy_message(k_buf_recv_pair.view<DeviceType>(), k_buf_recv_pair.view_host(), received);
+        }
       }
       k_buf_tmp = k_buf_recv_pair;
     } else k_buf_tmp = k_buf_send_pair;
