@@ -681,6 +681,10 @@ void PairLSDEM::process_contact(int i, int j, int calc_force_of_i_on_j, int tmp_
   double **grain_com = atom->xcom;
   double **grain_omega = atom->omega;
 
+  // the forces of the setup of a run are computed again at the same step,
+  //   so the contact history must not advance then, as in the granular pair styles
+  const bool history_update = (update->setupflag == 0);
+
   itype = type[i];
   jtype = type[j];
   xitmp = x[i][0];
@@ -743,7 +747,7 @@ void PairLSDEM::process_contact(int i, int j, int calc_force_of_i_on_j, int tmp_
   if (u <= 0) {
     // Reset shear force if no contact
     // If i and j are not a shear-interacting pair, it will skip the reset
-    if (touch_id[ni] == partner_body) {
+    if (history_update && (touch_id[ni] == partner_body)) {
       touch_id[ni] = -1;
       fs_ni[0] = 0.0;
       fs_ni[1] = 0.0;
@@ -832,8 +836,10 @@ void PairLSDEM::process_contact(int i, int j, int calc_force_of_i_on_j, int tmp_
 
   // Maxwell arm (1st, parallel, only repulsive)
   if (etan1ij > 0.0) {    // preprocessing guarantees that decayn1 > 0 if etan1 > 0
-    fn1[ni] = decayn1ij * fn1[ni] + etan1ij * (1.0 - decayn1ij) * v_rel_n_mag;
-    fn_mag += fn1[ni];
+    const double fn1_new =
+        history_update ? decayn1ij * fn1[ni] + etan1ij * (1.0 - decayn1ij) * v_rel_n_mag : fn1[ni];
+    if (history_update) fn1[ni] = fn1_new;
+    fn_mag += fn1_new;
     // Maxwell arm (2nd)
     // fn2[ni] = decayn2ij * fn2[ni] + etan2ij * (1.0 - decayn2ij) * v_rel_n_mag;
     // fn_mag += fn2[ni];
@@ -858,8 +864,9 @@ void PairLSDEM::process_contact(int i, int j, int calc_force_of_i_on_j, int tmp_
 
   // Check if the pair is valid for shear history calculation
   // Initialise if no contact
-  if (touch_id[ni] == -1) { touch_id[ni] = partner_body; }
-  if (touch_id[ni] != partner_body) {
+  if (touch_id[ni] == -1) {
+    if (history_update) touch_id[ni] = partner_body;
+  } else if (touch_id[ni] != partner_body) {
     if (comm->me == 0) {
       tagint node_tag = calc_force_of_i_on_j ? tag[i] : tag[j];
       int node_body = calc_force_of_i_on_j ? ibodyID : jbodyID;
@@ -879,6 +886,11 @@ void PairLSDEM::process_contact(int i, int j, int calc_force_of_i_on_j, int tmp_
   normal_old[0] = hsign * n_ni[0];
   normal_old[1] = hsign * n_ni[1];
   normal_old[2] = hsign * n_ni[2];
+
+  // Maxwell traction of the tangential arm, rotated and advanced in a copy
+  //   so that the stored history does not change in the setup
+  double fs1_tmp[3] = {0.0, 0.0, 0.0};
+  if (etat1ij > 0.0) MathExtra::copy3(fs1[ni], fs1_tmp);
 
   // Adjust fs_tmp to account for rotation of the contact normal and plane.
   if (MathExtra::lensq3(normal_old) > 0.0) {    // len3 > 0, but without the sqrt
@@ -919,7 +931,7 @@ void PairLSDEM::process_contact(int i, int j, int calc_force_of_i_on_j, int tmp_
         traction[2] = traction[2] * costheta + term1[2] + k[2] * term2;
       };
       rotate(fs_tmp);
-      if (etat1ij > 0.0) rotate(fs1[ni]);
+      if (etat1ij > 0.0) rotate(fs1_tmp);
     }
   }
 
@@ -955,8 +967,8 @@ void PairLSDEM::process_contact(int i, int j, int calc_force_of_i_on_j, int tmp_
     tangent[2] = fs_tmp[2] * v_rel_t_mag_inv;
   }
 
-  // Elastic spring shear stress increment
-  shear_incr = ktij * v_rel_t_mag * dt;
+  // Elastic spring shear stress increment, none if the history does not advance
+  shear_incr = history_update ? ktij * v_rel_t_mag * dt : 0.0;
 
   // New elastic force
   fs_tmp[0] -= shear_incr * tangent[0];
@@ -978,12 +990,14 @@ void PairLSDEM::process_contact(int i, int j, int calc_force_of_i_on_j, int tmp_
   }
 
   // Update saved elastic shear stress and normal (back into the node's i->j frame)
-  fs_ni[0] = hsign * fs_tmp[0];
-  fs_ni[1] = hsign * fs_tmp[1];
-  fs_ni[2] = hsign * fs_tmp[2];
-  n_ni[0] = hsign * normal[0];
-  n_ni[1] = hsign * normal[1];
-  n_ni[2] = hsign * normal[2];
+  if (history_update) {
+    fs_ni[0] = hsign * fs_tmp[0];
+    fs_ni[1] = hsign * fs_tmp[1];
+    fs_ni[2] = hsign * fs_tmp[2];
+    n_ni[0] = hsign * normal[0];
+    n_ni[1] = hsign * normal[1];
+    n_ni[2] = hsign * normal[2];
+  }
 
   // Placeholder for viscous and viscoelastic stress components
   fs_mag_add = 0.0;
@@ -994,12 +1008,14 @@ void PairLSDEM::process_contact(int i, int j, int calc_force_of_i_on_j, int tmp_
   // Maxwell arm (1st, parallel)
   if (etat1ij > 0.0) {    // preprocessing guarantees that decayt1 > 0 if etat1 > 0
     // The stored traction acts on the history node; v_rel_t is the slip of i relative to j.
-    double *fs1_ni = fs1[ni];
+    // The stored traction (rotated with the contact plane above) is only advanced and
+    //   saved if the history advances, otherwise it applies as it is.
     const double signed_drive = hsign * etat1ij * (1.0 - decayt1ij);
     for (int c = 0; c < 3; ++c) {
-      fs1_ni[c] = decayt1ij * fs1_ni[c] - signed_drive * v_rel_t[c];
-      fs_tmp[c] += hsign * fs1_ni[c];
+      if (history_update) fs1_tmp[c] = decayt1ij * fs1_tmp[c] - signed_drive * v_rel_t[c];
+      fs_tmp[c] += hsign * fs1_tmp[c];
     }
+    if (history_update) MathExtra::copy3(fs1_tmp, fs1[ni]);
     // Maxwell arm (2nd)
     // After rotating fs2[ni] with the contact plane, for each component c:
     // fs2[ni][c] = decayt2ij * fs2[ni][c] - hsign * etat2ij * (1.0 - decayt2ij) * v_rel_t[c];
