@@ -175,7 +175,7 @@ class FixRigidSmallLSDEM : public FixRigidSmall {
   void compute_forces_and_torques() override;
   void set_grid_geometry(int, int *, double *);
   void compute_grain_properties(int, int *, double *, double, double *);
-  void read_infile();
+  void read_infile(int);
   void read_gridfile(int, std::string, double *);
   void grow_body_ls();
   void reset_atom2body_ghost();

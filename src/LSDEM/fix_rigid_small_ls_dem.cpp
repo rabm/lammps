@@ -245,12 +245,9 @@ void FixRigidSmallLSDEM::init()
   if (ls_read_flag) return;
   // set in setup_pre_neighbor()
 
-  // allocate storage for LS-derived quantities (used in FixRigidSmall::setup_pre_neighbor() except for quat)
-
-  memory->create(itensor_custom, nlocal_body, 6, "rigid/small:itensor_custom");
-  memory->create(xcm_custom, nlocal_body, 3, "rigid/small:xcm_custom");
-  memory->create(mass_custom, nlocal_body, "rigid/small:mass_custom");
-  memory->create(quat_custom, nlocal_body, 4, "rigid/small:quat_custom");
+  // per-body storage for LS-derived quantities is allocated in setup_pre_neighbor(), not here,
+  //   because bodies can still migrate between init() and setup_pre_neighbor(),
+  //   e.g. via fix balance in setup_pre_exchange() or comm->exchange() in Verlet::setup()
 
   // Create complete list of LS gridfile names and data
   //   run in init b/c need to calculate size for fix property/atom
@@ -258,7 +255,7 @@ void FixRigidSmallLSDEM::init()
 
   read_quat = 0;
   if (inpfile) {
-    read_infile();
+    read_infile(0);
   } else {
     Molecule *onemol;
     int *grid_index = atom->grid_index;
@@ -358,6 +355,22 @@ void FixRigidSmallLSDEM::setup_pre_neighbor()
     commflag_ls = PARENT;
 
     reset_atom2body();
+
+    // allocate storage for LS-derived quantities (used in FixRigidSmall::setup_pre_neighbor() except for quat)
+    //   sized here since nlocal_body may have changed since init() due to migration during setup
+
+    memory->destroy(itensor_custom);
+    memory->destroy(xcm_custom);
+    memory->destroy(mass_custom);
+    memory->destroy(quat_custom);
+    memory->create(itensor_custom, nlocal_body, 6, "rigid/small:itensor_custom");
+    memory->create(xcm_custom, nlocal_body, 3, "rigid/small:xcm_custom");
+    memory->create(mass_custom, nlocal_body, "rigid/small:mass_custom");
+    memory->create(quat_custom, nlocal_body, 4, "rigid/small:quat_custom");
+
+    // per-body infile values are read now that bodies are on their final owners
+    if (inpfile) read_infile(1);
+
     // Copy data saved from infile or molecule file to local body structures
     //   This is the file id and scale for both, but also xcom for molecules
     if (inpfile) {
@@ -2252,12 +2265,14 @@ double FixRigidSmallLSDEM::memory_usage()
 }
 
 /* ----------------------------------------------------------------------
-   one-time prereading of file names for LS grid
-     collect unique gridfile names and min scale factors
-     set distributed flag
+   read the fix infile in one of two passes
+     perbody = 0, from init(): collect unique gridfile names and scale factors,
+       set distributed/global flags, no per-body values are stored
+     perbody = 1, from setup_pre_neighbor(): store mass, xcm, and quat for
+       bodies this proc owns, after any migration during setup
 ------------------------------------------------------------------------- */
 
-void FixRigidSmallLSDEM::read_infile()
+void FixRigidSmallLSDEM::read_infile(int perbody)
 {
   tagint id;
   int nchunk, eofflag, nlines;
@@ -2273,12 +2288,14 @@ void FixRigidSmallLSDEM::read_infile()
   int nlocal = atom->nlocal;
 
   std::unordered_map<tagint,int> hash;
-  for (int i = 0; i < nlocal; i++)
-    if (bodyown[i] >= 0) hash[atom->molecule[i]] = bodyown[i];
+  if (perbody) {
+    for (int i = 0; i < nlocal; i++)
+      if (bodyown[i] >= 0) hash[atom->molecule[i]] = bodyown[i];
 
-  // check for missing/duplicate body definitions
-  for (int i = 0; i < nlocal_body; i++)
-    mass_custom[i] = -1;
+    // check for missing/duplicate body definitions
+    for (int i = 0; i < nlocal_body; i++)
+      mass_custom[i] = -1;
+  }
 
   if (comm->me == 0) {
     fp = fopen(inpfile,"r");
@@ -2359,30 +2376,34 @@ void FixRigidSmallLSDEM::read_infile()
         if (mem_style != DISTRIBUTED && mem_style != GLOBAL)
           throw TokenizerException("invalid_rigid memory model ", std::to_string(mem_style));
 
-        if (mem_style == GLOBAL)
-          global_flag = 1;
-        if (mem_style == DISTRIBUTED)
-          distributed_flag = 1;
-
         scale = values.next_double();
         if (scale <= 0)
           error->one(FLERR, "Invalid scaling factor {}", scale);
 
         gridfile = values.next_string();
-        if (gridfile_data.find(gridfile) == gridfile_data.end()) {
-          set_size = gridfile_data.size();
-          gridfile_data[gridfile] = mydata;
-          gridfile_data[gridfile].style = mem_style;
-          gridfile_data[gridfile].id = set_size;
-          id_to_gridfile[set_size] = gridfile;
-          gridfile_to_id[gridfile] = set_size;
-        } else {
-          if (gridfile_data[gridfile].style != mem_style)
-            error->all(FLERR, "Grid file {} has two different memory styles", gridfile);
-        }
 
-        gridfile_data[gridfile].bodies.push_back(id);
-        gridfile_data[gridfile].scales.push_back(scale);
+        // gridfile metadata is only collected once, in the init() pass
+        if (!perbody) {
+          if (mem_style == GLOBAL)
+            global_flag = 1;
+          if (mem_style == DISTRIBUTED)
+            distributed_flag = 1;
+
+          if (gridfile_data.find(gridfile) == gridfile_data.end()) {
+            set_size = gridfile_data.size();
+            gridfile_data[gridfile] = mydata;
+            gridfile_data[gridfile].style = mem_style;
+            gridfile_data[gridfile].id = set_size;
+            id_to_gridfile[set_size] = gridfile;
+            gridfile_to_id[gridfile] = set_size;
+          } else {
+            if (gridfile_data[gridfile].style != mem_style)
+              error->all(FLERR, "Grid file {} has two different memory styles", gridfile);
+          }
+
+          gridfile_data[gridfile].bodies.push_back(id);
+          gridfile_data[gridfile].scales.push_back(scale);
+        }
 
         if (read_quat) {
           if (!skip) {
@@ -2404,9 +2425,10 @@ void FixRigidSmallLSDEM::read_infile()
 
   if (comm->me == 0) fclose(fp);
 
-  for (int i = 0; i < nlocal_body; i++)
-    if (mass_custom[i] == -1)
-      error->one(FLERR, "Must define all bodies in infile for ls/dem");
+  if (perbody)
+    for (int i = 0; i < nlocal_body; i++)
+      if (mass_custom[i] == -1)
+        error->one(FLERR, "Must define all bodies in infile for ls/dem");
 
   delete[] buffer;
 }
