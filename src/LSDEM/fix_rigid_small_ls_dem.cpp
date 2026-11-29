@@ -643,7 +643,7 @@ void FixRigidSmallLSDEM::process_levelsets()
       touch_id[i] = -1;
 
   // Copy gridfile extra data to bodyLS structure
-  for (i = 0; i < nmax_body; i++)
+  for (i = 0; i < nmax_bodyLS; i++)
     bodyLS[i].tagmin = MAXTAGINT;
 
   for (int i = 0; i < atom->nlocal; i++) {
@@ -1967,7 +1967,7 @@ int FixRigidSmallLSDEM::unpack_exchange(int nlocal, double *buf)
 
   // body info for atom that owns a rigid body
 
-  if (nlocal_bodyLS == nmax_body) grow_body_ls();
+  if (nlocal_bodyLS == nmax_bodyLS) grow_body_ls();
   memcpy(&bodyLS[nlocal_bodyLS], &buf[m], sizeof(BodyLS));
   m += bodysizeLS;
   bodyLS[nlocal_bodyLS].ilocal = nlocal;
