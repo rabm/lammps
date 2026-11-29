@@ -43,7 +43,8 @@ component transverse to the new slip. When any type pair uses a Maxwell
 arm, the pair style allocates both history fields. After the first run,
 ``d_ls_dem_fn1`` gives the normal Maxwell traction and ``d2_ls_dem_fs1[1]``
 through ``[3]`` give the Cartesian components of the tangential Maxwell
-traction on the history node.
+traction on the history node. When the node separates from its tracked
+grain, the contact reset also clears both Maxwell tractions.
 
 In the default fast method, each query node keeps a separate list of nearby
 surface nodes for each partner grain. A neighbor rebuild can discard the

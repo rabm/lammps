@@ -751,6 +751,10 @@ void PairLSDEM::process_contact(int i, int j, int calc_force_of_i_on_j, int tmp_
       n_ni[0] = 0.0;
       n_ni[1] = 0.0;
       n_ni[2] = 0.0;
+      if (fix_maxwell) {
+        fn1[ni] = 0.0;
+        std::fill_n(fs1[ni], 3, 0.0);
+      }
     }
     // Skip force calculation
     return;
