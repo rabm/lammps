@@ -76,6 +76,7 @@ class PairLSDEM : public Pair {
   int index_ls_dem_touch_id;
   int index_ls_dem_fn1;
   int index_ls_dem_fs1;
+  Fix *fix_maxwell = nullptr;
 
   class FixRigidLSDEM *fix_rigid;
   class FixRigidSmallLSDEM *fix_rigid_small;

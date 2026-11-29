@@ -202,7 +202,7 @@ void FixRigidSmallLSDEM::post_constructor()
     // Store positional information of grain on all atoms
     id_fix = utils::strdup(id + std::string("_FIX_PROP_ATOM"));
     modify->add_fix(fmt::format(
-      "{} all property/atom d2_ls_dem_n 3 d2_ls_dem_fs 3 i_ls_dem_touch_id d_ls_dem_fn1 d_ls_dem_fs1 ghost yes writedata no",
+      "{} all property/atom d2_ls_dem_n 3 d2_ls_dem_fs 3 i_ls_dem_touch_id ghost yes writedata no",
        id_fix));
     index_ls_dem_touch_id = atom->find_custom("ls_dem_touch_id", tmp1, tmp2);
   }

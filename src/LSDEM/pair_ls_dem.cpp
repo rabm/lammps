@@ -41,6 +41,7 @@
 #include <unordered_set>
 #include <vector>
 
+static constexpr char MAXWELL_FIX[] = "LSDEM_MAXWELL";
 static constexpr double BIG = 1.0e20;
 static constexpr double EPSILON = 1e-12;
 // default for "pair_style ls/dem auto": node-node cutoff = factor x largest node spacing
@@ -103,7 +104,7 @@ PairLSDEM::PairLSDEM(LAMMPS *_lmp) : Pair(_lmp),
   knp(nullptr),kt(nullptr), mu(nullptr), fix_rigid(nullptr),
   fix_rigid_small(nullptr)
 {
-  comm_forward = 9;
+  comm_forward = 7;
   writedata = 1;
   single_enable = 0;
   cutoff_mode = FIXED_CUTOFF;
@@ -120,6 +121,9 @@ PairLSDEM::PairLSDEM(LAMMPS *_lmp) : Pair(_lmp),
 
 PairLSDEM::~PairLSDEM()
 {
+  if (fix_maxwell && modify->get_fix_by_id(MAXWELL_FIX) == fix_maxwell)
+    modify->delete_fix(MAXWELL_FIX);
+
   if (allocated) {
     memory->destroy(setflag);
     memory->destroy(cutsq);
@@ -656,9 +660,9 @@ void PairLSDEM::process_contact(int i, int j, int calc_force_of_i_on_j, int tmp_
   double icomx, icomy, icomz, jcomx, jcomy, jcomz;
   double iomegax, iomegay, iomegaz, jomegax, jomegay, jomegaz, spin_norm;
   double normal[3], fn_mag, fpair[3], contact_point[3], lever[3], torque_pair[3];
-  double fs_tmp[3], fs_mag, fs_max, fs_mag_trial, k[3], costheta, term1[3], term2;
+  double fs_tmp[3], fs_mag, fs_max, fs_mag_trial, k[3], term1[3];
   double tangent[3], shear_incr, v_rel[3], v_rel_t[3], v_rel_n_mag, v_rel_t_mag, v_rel_t_mag_inv;
-  double normal_old[3], tangent_old[3], fs_mag_add, areai, areaj;
+  double normal_old[3], fs_mag_add, areai, areaj;
 
   double **x = atom->x;
   double **v = atom->v;
@@ -667,8 +671,8 @@ void PairLSDEM::process_contact(int i, int j, int calc_force_of_i_on_j, int tmp_
   double **n = atom->darray[index_ls_dem_n];
   double **fs = atom->darray[index_ls_dem_fs];
   int *touch_id = atom->ivector[index_ls_dem_touch_id];
-  double *fn1 = atom->dvector[index_ls_dem_fn1];
-  double *fs1 = atom->dvector[index_ls_dem_fs1];
+  double *fn1 = fix_maxwell ? atom->dvector[index_ls_dem_fn1] : nullptr;
+  double **fs1 = fix_maxwell ? atom->darray[index_ls_dem_fs1] : nullptr;
   tagint *tag = atom->tag;
   int *type = atom->type;
   int nlocal = atom->nlocal;
@@ -827,8 +831,8 @@ void PairLSDEM::process_contact(int i, int j, int calc_force_of_i_on_j, int tmp_
     fn1[ni] = decayn1ij * fn1[ni] + etan1ij * (1.0 - decayn1ij) * v_rel_n_mag;
     fn_mag += fn1[ni];
     // Maxwell arm (2nd)
-    //fn2_mag[i] = decayn2[itype][jtype] * fh2_mag[i] + etan2[itype][jtype] * (1-decayn2[itype][jtype]) * MAX(v_rel_n_mag, 0.0);
-    //fn_mag += fn2_mag[i]
+    // fn2[ni] = decayn2ij * fn2[ni] + etan2ij * (1.0 - decayn2ij) * v_rel_n_mag;
+    // fn_mag += fn2[ni];
   }
 
   // Only repulsive, do not allow tensile force without explicit bonding / cohesion
@@ -901,12 +905,17 @@ void PairLSDEM::process_contact(int i, int j, int calc_force_of_i_on_j, int tmp_
     //   fs_rot = fs cos + (k x fs) + k (k . fs) / (1 + cos), with cos = sqrt(1 - |k|^2)
     double sinsq = MathExtra::lensq3(k);    // sin^2(theta) = |k|^2
     if (sinsq > EPSILON * EPSILON) {        // Don't apply rotation if magnitude is tiny
-      costheta = sqrt(MAX(1.0 - sinsq, 0.0));
-      MathExtra::cross3(k, fs_tmp, term1);
-      term2 = MathExtra::dot3(k, fs_tmp) / (1.0 + costheta);
-      fs_tmp[0] = fs_tmp[0] * costheta + term1[0] + k[0] * term2;
-      fs_tmp[1] = fs_tmp[1] * costheta + term1[1] + k[1] * term2;
-      fs_tmp[2] = fs_tmp[2] * costheta + term1[2] + k[2] * term2;
+      const double costheta = sqrt(MAX(1.0 - sinsq, 0.0));
+      const double inv_one_plus_cos = 1.0 / (1.0 + costheta);
+      auto rotate = [&](double *traction) {
+        MathExtra::cross3(k, traction, term1);
+        const double term2 = MathExtra::dot3(k, traction) * inv_one_plus_cos;
+        traction[0] = traction[0] * costheta + term1[0] + k[0] * term2;
+        traction[1] = traction[1] * costheta + term1[1] + k[1] * term2;
+        traction[2] = traction[2] * costheta + term1[2] + k[2] * term2;
+      };
+      rotate(fs_tmp);
+      if (etat1ij > 0.0) rotate(fs1[ni]);
     }
   }
 
@@ -978,28 +987,19 @@ void PairLSDEM::process_contact(int i, int j, int calc_force_of_i_on_j, int tmp_
   // Viscous damping or dashpot (parallel, allowed in any direction)
   if (etatij > 0) { fs_mag_add += etatij * v_rel_t_mag; }
 
-  // Maxwell arm (1st, parallel, only repulsive)
+  // Maxwell arm (1st, parallel)
   if (etat1ij > 0.0) {    // preprocessing guarantees that decayt1 > 0 if etat1 > 0
-    // Get the old tangent vector
-    double norm = MathExtra::len3(fs_tmp);
-    if (norm != 0) {
-      v_rel_t_mag_inv = 1.0 / norm;
-    } else {
-      v_rel_t_mag_inv = 0.0;
+    // The stored traction acts on the history node; v_rel_t is the slip of i relative to j.
+    double *fs1_ni = fs1[ni];
+    const double signed_drive = hsign * etat1ij * (1.0 - decayt1ij);
+    for (int c = 0; c < 3; ++c) {
+      fs1_ni[c] = decayt1ij * fs1_ni[c] - signed_drive * v_rel_t[c];
+      fs_tmp[c] += hsign * fs1_ni[c];
     }
-    tangent_old[0] = fs_tmp[0] * v_rel_t_mag_inv;
-    tangent_old[1] = fs_tmp[1] * v_rel_t_mag_inv;
-    tangent_old[2] = fs_tmp[2] * v_rel_t_mag_inv;
-    // The dot(t_old,t) part accounts for the in-plane rotation of the tangent force.
-    // When the shear direction reverses, it correctly preserves the direction of the old force.
-    // However, when rotating towards the orthogonal direction, we inevitably lose some of the force.
-    // We could track the full vector, but it would cost more memory (and accessing time)
-    fs1[ni] = decayt1ij * fs1[ni] * MathExtra::dot3(tangent_old, tangent) +
-        etat1ij * (1 - decayt1ij) * v_rel_t_mag;    // v_rel_t_mag is always positive
-    fs_mag_add += fs1[ni];
     // Maxwell arm (2nd)
-    // fs2_mag[i] = exps2*fs2_mag[i] + etat2[itype][jtype]*(1-exps2)*v_rel_t_mag;
-    // fs_mag -= fs2_mag[i]
+    // After rotating fs2[ni] with the contact plane, for each component c:
+    // fs2[ni][c] = decayt2ij * fs2[ni][c] - hsign * etat2ij * (1.0 - decayt2ij) * v_rel_t[c];
+    // fs_tmp[c] += hsign * fs2[ni][c];
   }
 
   // Add potential viscous and viscoelastic components to shear stress (repulsive again)
@@ -1361,10 +1361,12 @@ void PairLSDEM::init_style()
   const double auto_cut = auto_cut_factor * spacing;
   if (cutoff_mode != FIXED_CUTOFF) maxcut = 0.0;
   bool used_auto = false;
+  bool use_maxwell = false;
   double node_cutoff = 0.0;
   for (int i = 1; i <= atom->ntypes; i++) {
     for (int j = i; j <= atom->ntypes; j++) {
       if (!setflag[i][j]) continue;
+      if (etan1[i][j] > 0.0 || etat1[i][j] > 0.0) use_maxwell = true;
       const double input = input_cut[i][j];
       if (cutoff_mode == AUTO_CUTOFF || input == AUTO_COEFF_CUTOFF) {
         if (spacing <= 0.0)
@@ -1385,6 +1387,19 @@ void PairLSDEM::init_style()
                    maxcut, cut[i][j]);
     }
   }
+  // Allocate both histories when any type pair uses a Maxwell arm.
+  if ((use_maxwell || fix_maxwell) &&
+      modify->get_fix_by_id(MAXWELL_FIX) != fix_maxwell)
+    error->all(FLERR, "Fix ID {} is reserved for ls/dem Maxwell history", MAXWELL_FIX);
+  if (use_maxwell && !fix_maxwell) {
+    fix_maxwell = modify->add_fix(fmt::format(
+        "{} all property/atom d_ls_dem_fn1 d2_ls_dem_fs1 3 writedata no", MAXWELL_FIX));
+  } else if (!use_maxwell && fix_maxwell) {
+    modify->delete_fix(MAXWELL_FIX);
+    fix_maxwell = nullptr;
+  }
+  comm_forward = use_maxwell ? 11 : 7;
+
   if (used_auto && comm->me == 0)
     utils::logmesg(lmp, "pair ls/dem: auto node-node cutoff = {:.8g} ({:g} x largest node "
                    "spacing {:.8g})\n", auto_cut, auto_cut_factor, spacing);
@@ -1707,7 +1722,8 @@ int PairLSDEM::pack_forward_comm(int n, int *list, double *buf, int, int *)
 {
   double **normal = atom->darray[index_ls_dem_n], **shear = atom->darray[index_ls_dem_fs];
   int *touch = atom->ivector[index_ls_dem_touch_id];
-  double *fn1 = atom->dvector[index_ls_dem_fn1], *fs1 = atom->dvector[index_ls_dem_fs1];
+  double *fn1 = fix_maxwell ? atom->dvector[index_ls_dem_fn1] : nullptr;
+  double **fs1 = fix_maxwell ? atom->darray[index_ls_dem_fs1] : nullptr;
   int m = 0;
   for (int k = 0; k < n; ++k) {
     const int i = list[k];
@@ -1715,8 +1731,11 @@ int PairLSDEM::pack_forward_comm(int n, int *list, double *buf, int, int *)
     std::copy_n(normal[i], 3, buf + m);
     std::copy_n(shear[i], 3, buf + m + 3);
     m += 6;
-    buf[m++] = fn1[i];
-    buf[m++] = fs1[i];
+    if (fix_maxwell) {
+      buf[m++] = fn1[i];
+      std::copy_n(fs1[i], 3, buf + m);
+      m += 3;
+    }
   }
   return m;
 }
@@ -1725,15 +1744,19 @@ void PairLSDEM::unpack_forward_comm(int n, int first, double *buf)
 {
   double **normal = atom->darray[index_ls_dem_n], **shear = atom->darray[index_ls_dem_fs];
   int *touch = atom->ivector[index_ls_dem_touch_id];
-  double *fn1 = atom->dvector[index_ls_dem_fn1], *fs1 = atom->dvector[index_ls_dem_fs1];
+  double *fn1 = fix_maxwell ? atom->dvector[index_ls_dem_fn1] : nullptr;
+  double **fs1 = fix_maxwell ? atom->darray[index_ls_dem_fs1] : nullptr;
   int m = 0;
   for (int i = first; i < first + n; ++i) {
     touch[i] = static_cast<int>(buf[m++]);
     std::copy_n(buf + m, 3, normal[i]);
     std::copy_n(buf + m + 3, 3, shear[i]);
     m += 6;
-    fn1[i] = buf[m++];
-    fs1[i] = buf[m++];
+    if (fix_maxwell) {
+      fn1[i] = buf[m++];
+      std::copy_n(buf + m, 3, fs1[i]);
+      m += 3;
+    }
   }
 }
 

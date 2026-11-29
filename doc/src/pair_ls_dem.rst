@@ -37,6 +37,14 @@ rigid fix can also trigger a one-time warning recommending
 affects other neighbor lists using that group. Enable it only when those
 interactions can be omitted for all styles.
 
+The tangential Maxwell arm carries its traction vector with the rotating
+contact plane. A change in slip direction can therefore leave a traction
+component transverse to the new slip. When any type pair uses a Maxwell
+arm, the pair style allocates both history fields. After the first run,
+``d_ls_dem_fn1`` gives the normal Maxwell traction and ``d2_ls_dem_fs1[1]``
+through ``[3]`` give the Cartesian components of the tangential Maxwell
+traction on the history node.
+
 In the default fast method, each query node keeps a separate list of nearby
 surface nodes for each partner grain. A neighbor rebuild can discard the
 whole list when that grain's level set cannot reach the query node before
