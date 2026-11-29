@@ -69,8 +69,8 @@ struct PairLSDEMKernelsKokkos {
 
   typename AT::t_int_2d_lr d_ivector;
   typename AT::t_kkfloat_2d d_dvector;
-  typename AT::t_double_2d_lr d_hist_n, d_hist_fs;
-  int touch_row, fn1_row, fs1_row;
+  typename AT::t_double_2d_lr d_hist_n, d_hist_fs, d_hist_fs1;
+  int touch_row, fn1_row;
 
   typename tdual_params::t_dev params;
 

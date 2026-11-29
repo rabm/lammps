@@ -829,6 +829,8 @@ void PairLSDEMKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
 
   auto &k_hist_n = atomKK->k_darray.view_host()[index_ls_dem_n].k_view;
   auto &k_hist_fs = atomKK->k_darray.view_host()[index_ls_dem_fs].k_view;
+  const uint64_t history_mask = IVECTOR_MASK | (fix_maxwell ? DVECTOR_MASK : 0);
+  auto *k_hist_fs1 = fix_maxwell ? &atomKK->k_darray.view_host()[index_ls_dem_fs1].k_view : nullptr;
   // The brick communicator can stage its packed buffer when MPI is not GPU-aware.
   // Honor an explicitly requested host exchange and ordinary host communicators.
   auto *brick = dynamic_cast<CommKokkos *>(comm);
@@ -837,15 +839,17 @@ void PairLSDEMKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
   const bool pack_on_tiled = execution_space == Device && dynamic_cast<CommTiledKokkos *>(comm) &&
       !lmp->kokkos->forward_pair_comm_legacy;
   if (!pack_on_brick && !pack_on_tiled) {
-    atomKK->sync(Host, IVECTOR_MASK | DVECTOR_MASK);
+    atomKK->sync(Host, history_mask);
     k_hist_n.sync_host();
     k_hist_fs.sync_host();
+    if (k_hist_fs1) k_hist_fs1->sync_host();
     comm->forward_comm(this);
-    atomKK->modified(Host, IVECTOR_MASK | DVECTOR_MASK);
+    atomKK->modified(Host, history_mask);
     k_hist_n.modify_host();
     k_hist_fs.modify_host();
+    if (k_hist_fs1) k_hist_fs1->modify_host();
   }
-  atomKK->sync(execution_space, IVECTOR_MASK | DVECTOR_MASK);
+  atomKK->sync(execution_space, history_mask);
   k_hist_n.template sync<DeviceType>();
   k_hist_fs.template sync<DeviceType>();
   kern.d_ivector = atomKK->k_ivector.template view<DeviceType>();
@@ -853,8 +857,11 @@ void PairLSDEMKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
   kern.d_hist_n = k_hist_n.template view<DeviceType>();
   kern.d_hist_fs = k_hist_fs.template view<DeviceType>();
   kern.touch_row = index_ls_dem_touch_id;
-  kern.fn1_row = index_ls_dem_fn1;
-  kern.fs1_row = index_ls_dem_fs1;
+  kern.fn1_row = fix_maxwell ? index_ls_dem_fn1 : -1;
+  if (k_hist_fs1) {
+    k_hist_fs1->template sync<DeviceType>();
+    kern.d_hist_fs1 = k_hist_fs1->template view<DeviceType>();
+  } else kern.d_hist_fs1 = {};
   if (pack_on_brick) brick->forward_comm_device<LMPDeviceType>(this);
   else if (pack_on_tiled) comm->forward_comm(this);
 
@@ -879,9 +886,10 @@ void PairLSDEMKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
   Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagPairLSDEMContact>(0, nrep), kern);
   Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagPairLSDEMGather>(0, nlocal), kern);
 
-  atomKK->modified(execution_space, IVECTOR_MASK | DVECTOR_MASK);
+  atomKK->modified(execution_space, history_mask);
   k_hist_n.template modify<DeviceType>();
   k_hist_fs.template modify<DeviceType>();
+  if (k_hist_fs1) k_hist_fs1->template modify<DeviceType>();
 
   // errors and warnings found on the device
 
@@ -956,20 +964,23 @@ int PairLSDEMKokkos<DeviceType>::pack_forward_comm_kokkos(
   auto buf = buffer.view<DeviceType>();
   auto normal = kern.d_hist_n, shear = kern.d_hist_fs;
   auto touch = Kokkos::subview(kern.d_ivector, kern.touch_row, Kokkos::ALL);
-  auto fn1 = Kokkos::subview(kern.d_dvector, kern.fn1_row, Kokkos::ALL);
-  auto fs1 = Kokkos::subview(kern.d_dvector, kern.fs1_row, Kokkos::ALL);
+  auto scalars = kern.d_dvector;
+  auto fs1 = kern.d_hist_fs1;
+  const int fn1_row = kern.fn1_row, width = comm_forward;
   Kokkos::parallel_for("ls/dem:pack_history", Kokkos::RangePolicy<DeviceType>(0,n),
     KOKKOS_LAMBDA(int k) {
-      const int i = send(k), m = 9*k;
+      const int i = send(k), m = width*k;
       buf(m) = touch(i);
       for (int j = 0; j < 3; ++j) {
         buf(m+1+j) = normal(i,j);
         buf(m+4+j) = shear(i,j);
       }
-      buf(m+7) = fn1(i);
-      buf(m+8) = fs1(i);
+      if (fn1_row >= 0) {
+        buf(m+7) = scalars(fn1_row,i);
+        for (int j = 0; j < 3; ++j) buf(m+8+j) = fs1(i,j);
+      }
     });
-  return 9*n;
+  return width*n;
 }
 
 template<class DeviceType>
@@ -979,18 +990,21 @@ void PairLSDEMKokkos<DeviceType>::unpack_forward_comm_kokkos(
   auto buf = buffer.view<DeviceType>();
   auto normal = kern.d_hist_n, shear = kern.d_hist_fs;
   auto touch = Kokkos::subview(kern.d_ivector, kern.touch_row, Kokkos::ALL);
-  auto fn1 = Kokkos::subview(kern.d_dvector, kern.fn1_row, Kokkos::ALL);
-  auto fs1 = Kokkos::subview(kern.d_dvector, kern.fs1_row, Kokkos::ALL);
+  auto scalars = kern.d_dvector;
+  auto fs1 = kern.d_hist_fs1;
+  const int fn1_row = kern.fn1_row, width = comm_forward;
   Kokkos::parallel_for("ls/dem:unpack_history", Kokkos::RangePolicy<DeviceType>(0,n),
     KOKKOS_LAMBDA(int k) {
-      const int i = first+k, m = 9*k;
+      const int i = first+k, m = width*k;
       touch(i) = static_cast<int>(buf(m));
       for (int j = 0; j < 3; ++j) {
         normal(i,j) = buf(m+1+j);
         shear(i,j) = buf(m+4+j);
       }
-      fn1(i) = buf(m+7);
-      fs1(i) = buf(m+8);
+      if (fn1_row >= 0) {
+        scalars(fn1_row,i) = buf(m+7);
+        for (int j = 0; j < 3; ++j) fs1(i,j) = buf(m+8+j);
+      }
     });
 }
 
@@ -1470,7 +1484,7 @@ void PairLSDEMKernelsKokkos<DeviceType>::contact(int i, int j, int calc_force_of
 {
   KK_FLOAT normal[3], fpair[3], contact_point[3], lever[3], torque_pair[3];
   KK_FLOAT fs_tmp[3], k[3], term1[3], tangent[3], v_rel[3], v_rel_t[3];
-  KK_FLOAT normal_old[3], tangent_old[3];
+  KK_FLOAT normal_old[3];
 
   // ghosts may not find bodytag if comm distance too small
 
@@ -1498,6 +1512,10 @@ void PairLSDEMKernelsKokkos<DeviceType>::contact(int i, int j, int calc_force_of
       d_hist_n(ni, 0) = 0.0;
       d_hist_n(ni, 1) = 0.0;
       d_hist_n(ni, 2) = 0.0;
+      if (fn1_row >= 0) {
+        d_dvector(fn1_row, ni) = 0.0;
+        for (int c = 0; c < 3; ++c) d_hist_fs1(ni,c) = 0.0;
+      }
     }
     return;
   }
@@ -1587,14 +1605,18 @@ void PairLSDEMKernelsKokkos<DeviceType>::contact(int i, int j, int calc_force_of
     if (sinsq > EPSILON * EPSILON) {
       const KK_FLOAT cmax = 1.0 - sinsq;
       const KK_FLOAT costheta = Kokkos::sqrt((cmax > 0.0) ? cmax : 0.0);
-      term1[0] = k[1] * fs_tmp[2] - k[2] * fs_tmp[1];
-      term1[1] = k[2] * fs_tmp[0] - k[0] * fs_tmp[2];
-      term1[2] = k[0] * fs_tmp[1] - k[1] * fs_tmp[0];
-      const KK_FLOAT term2 = (k[0] * fs_tmp[0] + k[1] * fs_tmp[1] + k[2] * fs_tmp[2]) /
-        (1.0 + costheta);
-      fs_tmp[0] = fs_tmp[0] * costheta + term1[0] + k[0] * term2;
-      fs_tmp[1] = fs_tmp[1] * costheta + term1[1] + k[1] * term2;
-      fs_tmp[2] = fs_tmp[2] * costheta + term1[2] + k[2] * term2;
+      const KK_FLOAT inv_one_plus_cos = 1.0 / (1.0 + costheta);
+      auto rotate = [&](auto *traction) {
+        term1[0] = k[1] * traction[2] - k[2] * traction[1];
+        term1[1] = k[2] * traction[0] - k[0] * traction[2];
+        term1[2] = k[0] * traction[1] - k[1] * traction[0];
+        const KK_FLOAT term2 = (k[0]*traction[0] + k[1]*traction[1] + k[2]*traction[2]) *
+          inv_one_plus_cos;
+        for (int c = 0; c < 3; ++c)
+          traction[c] = traction[c] * costheta + term1[c] + k[c] * term2;
+      };
+      rotate(fs_tmp);
+      if (p.etat1 > 0.0) rotate(&d_hist_fs1(ni,0));
     }
   }
 
@@ -1651,20 +1673,12 @@ void PairLSDEMKernelsKokkos<DeviceType>::contact(int i, int j, int calc_force_of
   KK_FLOAT fs_mag_add = 0.0;
   if (p.etat > 0) fs_mag_add += p.etat * v_rel_t_mag;
 
-  if (p.etan1 > 0.0) {
-    const KK_FLOAT norm =
-      Kokkos::sqrt(fs_tmp[0] * fs_tmp[0] + fs_tmp[1] * fs_tmp[1] + fs_tmp[2] * fs_tmp[2]);
-    if (norm != 0)
-      v_rel_t_mag_inv = 1.0 / norm;
-    else
-      v_rel_t_mag_inv = 0.0;
-    tangent_old[0] = fs_tmp[0] * v_rel_t_mag_inv;
-    tangent_old[1] = fs_tmp[1] * v_rel_t_mag_inv;
-    tangent_old[2] = fs_tmp[2] * v_rel_t_mag_inv;
-    d_dvector(fs1_row, ni) += p.decayt1 * d_dvector(fs1_row, ni) *
-      (tangent_old[0] * tangent[0] + tangent_old[1] * tangent[1] + tangent_old[2] * tangent[2]) +
-      p.etat1 * (1 - p.decayt1) * v_rel_t_mag;
-    fs_mag_add += d_dvector(fs1_row, ni);
+  if (p.etat1 > 0.0) {
+    const KK_FLOAT signed_drive = hsign * p.etat1 * (1.0 - p.decayt1);
+    for (int c = 0; c < 3; ++c) {
+      d_hist_fs1(ni,c) = p.decayt1 * d_hist_fs1(ni,c) - signed_drive * v_rel_t[c];
+      fs_tmp[c] += hsign * d_hist_fs1(ni,c);
+    }
   }
 
   fs_tmp[0] -= fs_mag_add * tangent[0];
