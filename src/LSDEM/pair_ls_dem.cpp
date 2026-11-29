@@ -979,7 +979,7 @@ void PairLSDEM::process_contact(int i, int j, int calc_force_of_i_on_j, int tmp_
   if (etatij > 0) { fs_mag_add += etatij * v_rel_t_mag; }
 
   // Maxwell arm (1st, parallel, only repulsive)
-  if (etan1ij > 0.0) {    // preprocessing guarantees that decayt1 > 0 if etat1 > 0
+  if (etat1ij > 0.0) {    // preprocessing guarantees that decayt1 > 0 if etat1 > 0
     // Get the old tangent vector
     double norm = MathExtra::len3(fs_tmp);
     if (norm != 0) {
@@ -994,7 +994,7 @@ void PairLSDEM::process_contact(int i, int j, int calc_force_of_i_on_j, int tmp_
     // When the shear direction reverses, it correctly preserves the direction of the old force.
     // However, when rotating towards the orthogonal direction, we inevitably lose some of the force.
     // We could track the full vector, but it would cost more memory (and accessing time)
-    fs1[ni] += decayt1ij * fs1[ni] * MathExtra::dot3(tangent_old, tangent) +
+    fs1[ni] = decayt1ij * fs1[ni] * MathExtra::dot3(tangent_old, tangent) +
         etat1ij * (1 - decayt1ij) * v_rel_t_mag;    // v_rel_t_mag is always positive
     fs_mag_add += fs1[ni];
     // Maxwell arm (2nd)
