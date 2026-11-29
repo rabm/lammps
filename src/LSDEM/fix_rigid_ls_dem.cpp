@@ -70,6 +70,7 @@ FixRigidLSDEM::FixRigidLSDEM(LAMMPS *lmp, int narg, char **arg) :
 {
   maxcut = -1;
   ls_read_flag = 0;
+  quatd2g_flag = 0;
 
   global_flag = 0;
   distributed_flag = 0;
@@ -743,49 +744,69 @@ void FixRigidLSDEM::init()
 
 /* ---------------------------------------------------------------------- */
 
-void FixRigidLSDEM::setup(int /*vflag*/)
+void FixRigidLSDEM::setup_pre_force(int /*vflag*/)
 {
-  // copy atom data into body after exchanged to ghosts
+  // the rotation from the body frame to the LS grid is computed once, after the atoms
+  //   have moved to their ranks, but before the forces of the first setup
+  // the body frame is not recomputed in later runs (reinitflag = 0), so it stays valid,
+  //   whereas quat_custom from the infile holds the orientation before the first run
 
-  int iatom;
-  int *mask = atom->mask;
-  double quat_conj[4];
-  int *q2g_owner;
-  memory->create(q2g_owner, nbody, "rigid/ls/dem:q2g_owner");
-  for (int ibody = 0; ibody < nbody; ibody++) {
+  if (!quatd2g_flag) {
+    int iatom;
+    int *mask = atom->mask;
+    double quat_conj[4];
+    int *q2g_owner;
+    memory->create(q2g_owner, nbody, "rigid/ls/dem:q2g_owner");
+    for (int ibody = 0; ibody < nbody; ibody++) {
 
-    // calculate relative rotation from inerital frame to LS grid
-    //   assume all atoms in body have equivalent initial quaterions
-    //   (user could incorrectly use diplace_atoms on subset)
-    // bodies are replicated but only ranks with a local atom of the body can compute this,
-    //   so the lowest such rank computes it and it is summed with zeros from all other ranks
-    q2g_owner[ibody] = comm->nprocs;
-    quatd2g[ibody][0] = quatd2g[ibody][1] = quatd2g[ibody][2] = quatd2g[ibody][3] = 0.0;
-    for (iatom = 0; iatom < atom->nlocal; iatom++) {
-      if (!(mask[iatom] & groupbit)) continue;
-      if (body[iatom] == ibody) break;
-    }
-    if (iatom == atom->nlocal) continue;
-
-    q2g_owner[ibody] = comm->me;
-    MathExtra::qconjugate(quat[ibody], quat_conj);
-    if (read_quat)
-      MathExtra::quatquat(quat_conj, quat_custom[ibody], quatd2g[ibody]);
-    else
-      MathExtra::quatquat(quat_conj, atom->quat[iatom], quatd2g[ibody]);
-  }
-
-  MPI_Allreduce(MPI_IN_PLACE, q2g_owner, nbody, MPI_INT, MPI_MIN, world);
-  for (int ibody = 0; ibody < nbody; ibody++) {
-    if (q2g_owner[ibody] == comm->nprocs)
-      error->all(FLERR, "Rigid body {} has no atoms in fix rigid/ls/dem", ibody + 1);
-    if (q2g_owner[ibody] != comm->me)
+      // calculate relative rotation from inerital frame to LS grid
+      //   assume all atoms in body have equivalent initial quaterions
+      //   (user could incorrectly use diplace_atoms on subset)
+      // bodies are replicated but only ranks with a local atom of the body can compute this,
+      //   so the lowest such rank computes it and it is summed with zeros from all other ranks
+      q2g_owner[ibody] = comm->nprocs;
       quatd2g[ibody][0] = quatd2g[ibody][1] = quatd2g[ibody][2] = quatd2g[ibody][3] = 0.0;
-  }
-  if (nbody) MPI_Allreduce(MPI_IN_PLACE, &quatd2g[0][0], 4 * nbody, MPI_DOUBLE, MPI_SUM, world);
-  memory->destroy(q2g_owner);
+      for (iatom = 0; iatom < atom->nlocal; iatom++) {
+        if (!(mask[iatom] & groupbit)) continue;
+        if (body[iatom] == ibody) break;
+      }
+      if (iatom == atom->nlocal) continue;
 
-  memory->destroy(itensor_custom);
+      q2g_owner[ibody] = comm->me;
+      MathExtra::qconjugate(quat[ibody], quat_conj);
+      if (read_quat)
+        MathExtra::quatquat(quat_conj, quat_custom[ibody], quatd2g[ibody]);
+      else
+        MathExtra::quatquat(quat_conj, atom->quat[iatom], quatd2g[ibody]);
+    }
+
+    MPI_Allreduce(MPI_IN_PLACE, q2g_owner, nbody, MPI_INT, MPI_MIN, world);
+    for (int ibody = 0; ibody < nbody; ibody++) {
+      if (q2g_owner[ibody] == comm->nprocs)
+        error->all(FLERR, "Rigid body {} has no atoms in fix rigid/ls/dem", ibody + 1);
+      if (q2g_owner[ibody] != comm->me)
+        quatd2g[ibody][0] = quatd2g[ibody][1] = quatd2g[ibody][2] = quatd2g[ibody][3] = 0.0;
+    }
+    if (nbody) MPI_Allreduce(MPI_IN_PLACE, &quatd2g[0][0], 4 * nbody, MPI_DOUBLE, MPI_SUM, world);
+    memory->destroy(q2g_owner);
+
+    memory->destroy(itensor_custom);
+    memory->destroy(quat_custom);
+    quatd2g_flag = 1;
+  }
+
+  // the grain center, orientation, and spin of each atom are otherwise only set in
+  //   initial_integrate(), so the forces of the setup and the contact candidates of
+  //   the pair style from the neighbor list build of the setup would use values
+  //   from the data file or from before the last run
+  // omega is only computed from angmom in FixRigid::setup(), after the setup forces
+  // the ghost atoms received the old values with the borders, so communicate them again
+
+  for (int ibody = 0; ibody < nbody; ibody++)
+    MathExtra::angmom_to_omega(angmom[ibody], ex_space[ibody], ey_space[ibody], ez_space[ibody],
+                               inertia[ibody], omega[ibody]);
+  set_atom_grain_data();
+  comm->forward_comm();
 }
 
 /* ---------------------------------------------------------------------- */
@@ -793,7 +814,16 @@ void FixRigidLSDEM::setup(int /*vflag*/)
 void FixRigidLSDEM::initial_integrate(int vflag)
 {
   FixRigid::initial_integrate(vflag);
+  set_atom_grain_data();
+}
 
+/* ----------------------------------------------------------------------
+   copy the center, orientation (relative to the LS grid), and spin of each
+   body to its local atoms
+------------------------------------------------------------------------- */
+
+void FixRigidLSDEM::set_atom_grain_data()
+{
   int *mask = atom->mask;
   double **grain_com = atom->xcom;
   double **grain_quat = atom->quat;

@@ -176,6 +176,7 @@ class FixRigidSmallLSDEM : public FixRigidSmall {
   void set_grid_geometry(int, int *, double *);
   void compute_grain_properties(int, int *, double *, double, double *);
   void read_infile(int);
+  void set_atom_grain_data();
   void read_gridfile(int, std::string, double *);
   void grow_body_ls();
   void reset_atom2body_ghost();

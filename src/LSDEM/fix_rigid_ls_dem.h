@@ -33,7 +33,7 @@ class FixRigidLSDEM : public FixRigid {
   int setmask() override;
   void post_constructor() override;
   void init() override;
-  void setup(int) override;
+  void setup_pre_force(int) override;
   void initial_integrate(int) override;
   void set_arrays(int) override;
   void write_restart_file(const char *) override;
@@ -64,6 +64,7 @@ class FixRigidLSDEM : public FixRigid {
   char *id_fix;
   int index_ls_dem_touch_id;
   int read_quat;
+  int quatd2g_flag;             // 1 once quatd2g is set
 
   int nmax_distributed;
   double **dist_grid_values;
@@ -98,6 +99,7 @@ class FixRigidLSDEM : public FixRigid {
   int *node_index;
 
   void compute_forces_and_torques() override;
+  void set_atom_grain_data();
   void compute_grain_properties(int, double*, std::string);
   void read_gridfile(int, int, std::string, int **, double *);
   int read_infile(char **);

@@ -1200,6 +1200,19 @@ void FixRigidSmallLSDEM::duplicate_global_grids(int *grid_size_flat)
 
 void FixRigidSmallLSDEM::setup_pre_force(int vflag)
 {
+  // the grain center, orientation, and spin of each atom are otherwise only set in
+  //   initial_integrate(), so the forces of the setup and the contact candidates of
+  //   the pair style from the neighbor list build of the setup would use values
+  //   from the data file (where they are zero) or from before the last run
+  // omega is only computed from angmom in FixRigidSmall::setup(), after the setup forces
+
+  for (int ibody = 0; ibody < nlocal_body; ibody++) {
+    Body *b = &body[ibody];
+    MathExtra::angmom_to_omega(b->angmom, b->ex_space, b->ey_space, b->ez_space, b->inertia,
+                               b->omega);
+  }
+  set_atom_grain_data();
+
   pre_force(vflag);
 }
 
@@ -1253,6 +1266,16 @@ void FixRigidSmallLSDEM::initial_integrate(int vflag)
   comm->forward_comm(this, 4);
   commflag_ls = PARENT;
 
+  set_atom_grain_data();
+}
+
+/* ----------------------------------------------------------------------
+   copy the center, orientation (relative to the LS grid), and spin of
+   the body of each owned atom to the atom, ghosts get them in pre_force()
+------------------------------------------------------------------------- */
+
+void FixRigidSmallLSDEM::set_atom_grain_data()
+{
   int *mask = atom->mask;
   double **grain_com = atom->xcom;
   double **grain_quat = atom->quat;
