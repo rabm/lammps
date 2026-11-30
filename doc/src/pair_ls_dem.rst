@@ -60,6 +60,21 @@ the neighbor cutoff is shorter. For a small number of large grains,
 ``fix rigid/ls/dem`` stores body information on every rank and avoids
 this owner-distance requirement at the cost of global reductions.
 
+.. note::
+
+   Without an infile, ``fix rigid/small/ls/dem`` takes the mass and level
+   set of each grain from its molecule template and its velocity from the
+   velocities of its nodes, divided by the number of nodes, so values given
+   with the :doc:`velocity <velocity>` command are scaled down by that
+   number. This only happens when the grains are first set up: after
+   :doc:`read_restart <read_restart>` with the same fix ID and style, the
+   nodes keep the velocities of their grains. Restart files do not store
+   molecule templates, so define them again with the :doc:`molecule
+   <molecule>` command after ``read_restart``, in the same order as in the
+   original input. The node masses should add up to the mass of the
+   template, otherwise the velocities after a restart are scaled by the
+   ratio of the two masses.
+
 With array storage, the closest node to a ghost query node must be chosen
 among all nodes of the partner grain near it, which can lie up to twice the
 pair cutoff from the local atoms. The pair style therefore raises the

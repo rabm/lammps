@@ -73,6 +73,8 @@ FixRigidSmallLSDEM::FixRigidSmallLSDEM(LAMMPS *lmp, int narg, char **arg) :
 {
   maxcut = -1;
   ls_read_flag = 0;
+  restart_vel_flag = 0;
+  restart_global = 1;
   global_flag = 0;
   distributed_flag = 0;
   storage_mode = ARRAY;
@@ -257,6 +259,22 @@ void FixRigidSmallLSDEM::init()
   if (inpfile) {
     read_infile(0);
   } else {
+    // each atom refers to the molecule template of its grain, which holds the level set
+    //   grid file, but restart files do not store molecule templates
+
+    int *mask = atom->mask;
+    int bad = 0;
+    for (int i = 0; i < atom->nlocal; i++) {
+      if (!(mask[i] & groupbit)) continue;
+      const int imol = atom->grid_index[i];
+      if ((imol < 0) || (imol >= atom->nmolecule) || !atom->molecules[imol]->lsdemflag) bad = 1;
+    }
+    int anybad;
+    MPI_Allreduce(&bad, &anybad, 1, MPI_INT, MPI_MAX, world);
+    if (anybad)
+      error->all(FLERR, "Fix rigid/small/ls/dem atoms refer to ls/dem molecule templates that are "
+                 "not defined. Redefine molecules as in the original input or use an infile"); 
+
     Molecule *onemol;
     int *grid_index = atom->grid_index;
     std::string gridfile;
@@ -406,8 +424,9 @@ void FixRigidSmallLSDEM::setup_pre_neighbor()
         MathExtra::quatquat(quat_conj, atom->quat[iatom], bodyLS[ibody].quatd2g);
       }
 
-      if (!inpfile) {
+      if (!inpfile && !restart_vel_flag) {
         // scale velocities by # of nodes unlike in rigid b/c nodal count is arbitrary
+        //   but not after a restart, where the atoms already move with their bodies
         body[ibody].vcm[0] /= body[ibody].natoms;
         body[ibody].vcm[1] /= body[ibody].natoms;
         body[ibody].vcm[2] /= body[ibody].natoms;
@@ -466,9 +485,14 @@ void FixRigidSmallLSDEM::copy_mol_data_to_bodies()
     bodyLS[ibody].style = onemol->grid_style;
     bodyLS[ibody].grid_scale = onemol->grid_scale;
     mass_custom[ibody] = onemol->masstotal;
-    xcm_custom[ibody][0] = xcom[i][0];
-    xcm_custom[ibody][1] = xcom[i][1];
-    xcm_custom[ibody][2] = xcom[i][2];
+
+    // FixRigidSmall unwraps the atoms with their image flags, but after a restart xcom is
+    //   the center of the body mapped into the box, so use its image closest to this atom
+    double unwrap[3], del[3];
+    domain->unmap(atom->x[i], atom->image[i], unwrap);
+    MathExtra::sub3(xcom[i], unwrap, del);
+    domain->minimum_image(FLERR, del);
+    MathExtra::add3(unwrap, del, xcm_custom[ibody]);
   }
 }
 
@@ -1494,6 +1518,31 @@ void FixRigidSmallLSDEM::set_arrays(int i)
   atom_grid_style[i] = -1;
   if (storage_mode == WATERSHED)
     node_index[i] = -1;
+}
+
+/* ----------------------------------------------------------------------
+   pack global state of the fix into restart file:
+   the atom velocities in the restart file are those of their bodies
+------------------------------------------------------------------------- */
+
+void FixRigidSmallLSDEM::write_restart(FILE *fp)
+{
+  if (comm->me == 0) {
+    double list[1] = {1.0};
+    int size = sizeof(list);
+    fwrite(&size, sizeof(int), 1, fp);
+    fwrite(list, sizeof(double), 1, fp);
+  }
+}
+
+/* ----------------------------------------------------------------------
+   use global state of the fix from restart file
+------------------------------------------------------------------------- */
+
+void FixRigidSmallLSDEM::restart(char *buf)
+{
+  auto *list = (double *) buf;
+  restart_vel_flag = static_cast<int>(list[0]);
 }
 
 /* ----------------------------------------------------------------------

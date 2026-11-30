@@ -45,6 +45,8 @@ class FixRigidSmallLSDEM : public FixRigidSmall {
   void copy_arrays(int, int, int) override;
   void set_arrays(int) override;
   void write_restart_file(const char *) override;
+  void write_restart(FILE *) override;
+  void restart(char *) override;
   void set_molecule(int, tagint, int, double *, double *, double *) override;
 
   int pack_border(int, int *, double *) override;
@@ -93,6 +95,7 @@ class FixRigidSmallLSDEM : public FixRigidSmall {
  protected:
   int ls_read_flag, global_flag, distributed_flag, storage_mode;
   int read_quat;
+  int restart_vel_flag;    // 1 if body velocities come from a previous run (restart file)
   int commflag_ls;
   int commflag_rev_ls;
   int nmax_distributed;
