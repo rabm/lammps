@@ -1230,7 +1230,7 @@ void FixRigidSmallLSDEM::setup_pre_force(int vflag)
   //   from the data file (where they are zero) or from before the last run
   // omega is only computed from angmom in FixRigidSmall::setup(), after the setup forces
 
-  for (int ibody = 0; ibody < nlocal_body; ibody++) {
+  for (int ibody = 0; ibody < nlocal_body + nghost_body; ibody++) {
     Body *b = &body[ibody];
     MathExtra::angmom_to_omega(b->angmom, b->ex_space, b->ey_space, b->ez_space, b->inertia,
                                b->omega);
