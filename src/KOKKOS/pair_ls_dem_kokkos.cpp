@@ -600,7 +600,7 @@ void PairLSDEMKokkos<DeviceType>::build_segments()
   int newglobal = 0;
   LSDEMExtra::GridInfo g;
 
-  // watershed bins of a node ordered by bin, a bin of its table is not also taken from its buffer
+  // Both rigid fixes exclude a node's owned bins when constructing its watershed buffer.
 
   constexpr bool separate_device =
     !std::is_same_v<typename DeviceType::memory_space, typename LMPHostType::memory_space>;
@@ -620,8 +620,7 @@ void PairLSDEMKokkos<DeviceType>::build_segments()
       }
     };
     for (const auto &e : *g.ws_table) append(e.first, e.second, true);
-    for (const auto &e : *g.ws_buffer)
-      if (g.ws_table->count(e.first) == 0) append(e.first, e.second, false);
+    for (const auto &e : *g.ws_buffer) append(e.first, e.second, false);
     if (sort_on_host) {
       std::sort(wsbin.begin(), wsbin.end());
       for (const auto &e : wsbin) {
