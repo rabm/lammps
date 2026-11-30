@@ -606,22 +606,30 @@ void PairLSDEMKokkos<DeviceType>::build_segments()
     !std::is_same_v<typename DeviceType::memory_space, typename LMPHostType::memory_space>;
   std::vector<std::pair<int, double>> wsbin;
   auto add_ws = [&](std::vector<int> &keys, std::vector<double> &values) {
+    const bool sort_on_host = g.global || !separate_device;
+    const auto begin = keys.size();
     wsbin.clear();
-    for (const auto &e : *g.ws_table) wsbin.emplace_back(e.first, e.second);
-    const int nown = wsbin.size();
+    auto append = [&](int bin, double value, bool owned) {
+      if (bin < 0 || bin > MAXSMALLINT / 2)
+        error->one(FLERR, "Watershed bin {} out of range for pair ls/dem/kk", bin);
+      const int key = 2 * bin + owned;
+      if (sort_on_host) wsbin.emplace_back(key, value);
+      else {
+        keys.push_back(key);
+        values.push_back(value);
+      }
+    };
+    for (const auto &e : *g.ws_table) append(e.first, e.second, true);
     for (const auto &e : *g.ws_buffer)
-      if (g.ws_table->count(e.first) == 0) wsbin.emplace_back(e.first, e.second);
-    for (int m = 0; m < (int) wsbin.size(); m++) {
-      if ((wsbin[m].first < 0) || (wsbin[m].first > MAXSMALLINT / 2))
-        error->one(FLERR, "Watershed bin {} out of range for pair ls/dem/kk", wsbin[m].first);
-      wsbin[m].first = 2 * wsbin[m].first + (m < nown);
+      if (g.ws_table->count(e.first) == 0) append(e.first, e.second, false);
+    if (sort_on_host) {
+      std::sort(wsbin.begin(), wsbin.end());
+      for (const auto &e : wsbin) {
+        keys.push_back(e.first);
+        values.push_back(e.second);
+      }
     }
-    if (g.global || !separate_device) std::sort(wsbin.begin(), wsbin.end());
-    for (const auto &e : wsbin) {
-      keys.push_back(e.first);
-      values.push_back(e.second);
-    }
-    return (int) wsbin.size();
+    return static_cast<int>(keys.size() - begin);
   };
 
   for (int a = 0; a < ntotal; a++) {
