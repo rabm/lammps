@@ -1486,9 +1486,8 @@ void FixRigidSmallLSDEM::copy_arrays(int i, int j, int delflag)
   atom_grid_style[j] = atom_grid_style[i];
 
   if (distributed_flag) {
-    if (atom2body[i] < 0) return;
-    if (bodyLS[atom2body[i]].style != DISTRIBUTED)
-      return;
+    // atom2body is rebuilt after atoms are sorted or exchanged.
+    if (atom_grid_style[i] != DISTRIBUTED) return;
 
     if (storage_mode == WATERSHED) {
       dist_ws_tables[j].clear();
