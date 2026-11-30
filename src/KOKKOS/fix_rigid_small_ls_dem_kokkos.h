@@ -65,12 +65,15 @@ class FixRigidSmallLSDEMKokkos : public FixRigidSmallLSDEMT<FixRigidSmallKokkos<
 
   void upload_ls();
   void copy_bodies_to_nodes();
+  void check_ghost_bodies();
   void reset_atom2body_ghost_kokkos();
   void compute_forces_and_torques_ls();
 
  protected:
   // set while the host owns the data during setup
   bool host_phase;
+  bool local_body_state = false;
+  bool ghost_bodies_complete = false;
 
   // quatd2g of the owned bodies
   DAT::tdual_double_2d_lr k_quatd2g;

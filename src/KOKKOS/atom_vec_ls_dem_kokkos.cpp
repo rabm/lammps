@@ -16,11 +16,17 @@
 
 #include "atom_kokkos.h"
 #include "atom_masks.h"
+#include "comm_kokkos.h"
 #include "error.h"
 #include "fix.h"
+#include "fix_property_atom.h"
+#include "force.h"
 #include "kokkos.h"
 #include "memory_kokkos.h"
 #include "modify.h"
+#include "pair_ls_dem.h"
+#include "update.h"
+#include "verlet_kokkos.h"
 
 using namespace LAMMPS_NS;
 
@@ -38,6 +44,8 @@ AtomVecLSDEMKokkos::AtomVecLSDEMKokkos(LAMMPS *lmp) :
 void AtomVecLSDEMKokkos::init()
 {
   AtomVecLSDEM::init();
+  // Reconsider the layout on every run: fixes may have been removed or replaced.
+  set_body_forward(true);
 
   set_atom_masks();
 
@@ -49,6 +57,38 @@ void AtomVecLSDEMKokkos::init()
     const int index = atom->find_custom(name, flag, cols);
     if ((index >= 0) && (flag == 1) && (cols == 3)) host_comm_darrays.push_back(index);
   }
+}
+
+/* ----------------------------------------------------------------------
+   The LS-DEM rigid fix can populate body fields on ghosts while integrating.
+   Other integrators or fixes may write the same fields between integration
+   and forward communication, so use the ordinary layout for those cases.
+------------------------------------------------------------------------- */
+
+bool AtomVecLSDEMKokkos::enable_local_body_state(Fix *rigid)
+{
+  if (atom->avec != this || !dynamic_cast<PairLSDEM *>(force->pair) || !comm->ghost_velocity || comm->nprocs == 1 ||
+      !dynamic_cast<CommKokkos *>(comm) || update->whichflag != 1 ||
+      !dynamic_cast<VerletKokkos *>(update->integrate) || rigid->igroup != 0)
+    return false;
+  for (auto *fix : modify->get_fix_list())
+    if (fix != rigid && (!dynamic_cast<FixPropertyAtom *>(fix) || modify->get_fix_mask(fix)))
+      return false;
+  set_body_forward(false);
+  set_atom_masks();
+  return true;
+}
+
+void AtomVecLSDEMKokkos::set_body_forward(bool forward)
+{
+  if (forward == !fields_comm_vel.empty()) return;
+  fields_comm_vel.clear();
+  fields_border = {"molecule"};
+  // Border sizing adds the ordinary velocity width. Keep the body fields
+  // in the border width when they are omitted from ordinary velocity sends.
+  auto &fields = forward ? fields_comm_vel : fields_border;
+  fields.insert(fields.end(), {"xcom", "quat", "omega"});
+  setup_fields();
 }
 
 /* ----------------------------------------------------------------------

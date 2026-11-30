@@ -15,6 +15,7 @@
 #include "fix_rigid_small_ls_dem_kokkos.h"
 
 #include "atom_kokkos.h"
+#include "atom_vec_ls_dem_kokkos.h"
 #include "atom_masks.h"
 #include "atom_vec_kokkos.h"
 #include "comm_kokkos.h"
@@ -71,6 +72,9 @@ template <class DeviceType>
 void FixRigidSmallLSDEMKokkos<DeviceType>::init()
 {
   Parent::init();
+  auto *avec = dynamic_cast<AtomVecLSDEMKokkos *>(this->atom->avec);
+  local_body_state = avec && avec->enable_local_body_state(this);
+  ghost_bodies_complete = false;
   this->exchange_comm_device = 0;
   this->sort_device = 0;
 }
@@ -99,6 +103,7 @@ void FixRigidSmallLSDEMKokkos<DeviceType>::setup(int vflag)
 {
   KKBase::setup(vflag);
   upload_ls();
+  if (local_body_state) check_ghost_bodies();
 }
 
 /* ---------------------------------------------------------------------- */
@@ -145,6 +150,7 @@ void FixRigidSmallLSDEMKokkos<DeviceType>::pre_force(int vflag)
   // Between neighbor rebuilds the ghost slots and their body indices stay in place.
   // Verlet's atom forward exchange has already copied the node fields for this step.
   // Keep the fix exchange when another pre-force callback could have changed them.
+  if (this->neighbor->ago > 0 && ghost_bodies_complete) return;
   if (this->neighbor->ago > 0 && this->comm->ghost_velocity && this->modify->n_pre_force == 1 &&
       (this->atomKK->avecKK->datamask_comm_vel & NODE_MASK) == NODE_MASK &&
       dynamic_cast<VerletKokkos *>(this->update->integrate))
@@ -158,7 +164,10 @@ void FixRigidSmallLSDEMKokkos<DeviceType>::pre_force(int vflag)
   this->k_bodytag.template modify<DeviceType>();
   this->atomKK->modified(this->execution_space, NODE_MASK);
 
-  reset_atom2body_ghost_kokkos();
+  if (!local_body_state || this->neighbor->ago == 0) {
+    reset_atom2body_ghost_kokkos();
+    if (local_body_state) check_ghost_bodies();
+  }
 }
 
 /* ---------------------------------------------------------------------- */
@@ -310,7 +319,8 @@ void FixRigidSmallLSDEMKokkos<DeviceType>::copy_bodies_to_nodes()
   const int groupbit = this->groupbit;
 
   int nbad = 0;
-  Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType>(0, this->atom->nlocal),
+  const int nodes = this->atom->nlocal + (ghost_bodies_complete ? this->atom->nghost : 0);
+  Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType>(0, nodes),
                           KOKKOS_LAMBDA(const int i, int &bad) {
     if (!(d_mask(i) & groupbit)) return;
     const int ibody = d_atom2body(i);
@@ -334,6 +344,25 @@ void FixRigidSmallLSDEMKokkos<DeviceType>::copy_bodies_to_nodes()
   atomKK->modified(this->execution_space, NODE_MASK);
 
   if (nbad) this->error->one(FLERR, "Fix {} has {} atoms without a body", this->style, nbad);
+}
+
+/* ----------------------------------------------------------------------
+   A surface node can reach a rank that has no copy of its body. Keep the
+   per-node fix exchange on every rank if any ghost lacks a body record.
+   The mapping is stable until borders are rebuilt.
+------------------------------------------------------------------------- */
+
+template <class DeviceType>
+void FixRigidSmallLSDEMKokkos<DeviceType>::check_ghost_bodies()
+{
+  this->k_atom2body.template sync<DeviceType>();
+  auto map = this->k_atom2body.template view<DeviceType>();
+  const int first = this->atom->nlocal;
+  int missing = 0, any_missing;
+  Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType>(first, first + this->atom->nghost),
+    KOKKOS_LAMBDA(int i, int &count) { count += map(i) < 0; }, missing);
+  MPI_Allreduce(&missing, &any_missing, 1, MPI_INT, MPI_MAX, this->world);
+  ghost_bodies_complete = any_missing == 0;
 }
 
 /* ----------------------------------------------------------------------

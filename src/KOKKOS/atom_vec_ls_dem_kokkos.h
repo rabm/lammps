@@ -33,6 +33,7 @@ class AtomVecLSDEMKokkos : public AtomVecKokkos, public AtomVecLSDEM {
  public:
   AtomVecLSDEMKokkos(class LAMMPS *);
   void init() override;
+  bool enable_local_body_state(class Fix *);
 
   void grow(int) override;
   void grow_pointers() override;
@@ -42,6 +43,7 @@ class AtomVecLSDEMKokkos : public AtomVecKokkos, public AtomVecLSDEM {
   void sync_pinned(ExecutionSpace space, uint64_t mask, int async_flag = 0) override;
 
  private:
+  void set_body_forward(bool);
   DAT::t_kkfloat_1d_3 d_xcom;
   HAT::t_kkfloat_1d_3 h_xcom;
   DAT::t_kkfloat_1d_4 d_quat;

@@ -15,6 +15,7 @@
 #include "fix_rigid_ls_dem_kokkos.h"
 
 #include "atom_kokkos.h"
+#include "atom_vec_ls_dem_kokkos.h"
 #include "atom_masks.h"
 #include "domain.h"
 #include "error.h"
@@ -68,6 +69,8 @@ void FixRigidLSDEMKokkos<DeviceType>::init()
   const bool init_touch = !ls_read_flag;
   if (init_touch) atomKK->k_ivector.sync_host();
   FixRigidLSDEM::init();
+  auto *avec = dynamic_cast<AtomVecLSDEMKokkos *>(atom->avec);
+  local_body_state = avec && avec->enable_local_body_state(this);
   if (init_touch) atomKK->k_ivector.modify_host();
   exchange_comm_device = 0;
   sort_device = 0;
@@ -172,6 +175,9 @@ void FixRigidLSDEMKokkos<DeviceType>::upload_atoms()
     for (int k = 0; k < 3; k++) h_displace(i, k) = displace[i][k];
     if ((body[i] >= 0) && (mask[i] & groupbit)) h_bstart(body[i] + 1)++;
   }
+  // Border communication has filled the host body indices for the new ghosts.
+  if (local_body_state)
+    for (int i = nlocal; i < nlocal + atom->nghost; ++i) h_body(i) = body[i];
   for (int ibody = 0; ibody < nbody; ibody++) h_bstart(ibody + 1) += h_bstart(ibody);
   std::vector<int> fill(nbody, 0);
   for (int i = 0; i < nlocal; i++)
@@ -401,7 +407,8 @@ void FixRigidLSDEMKokkos<DeviceType>::copy_bodies_to_nodes()
   const int groupbit = this->groupbit;
 
   int nbad = 0;
-  Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType>(0, atom->nlocal),
+  const int nodes = atom->nlocal + (local_body_state ? atom->nghost : 0);
+  Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType>(0, nodes),
                           KOKKOS_LAMBDA(const int i, int &bad) {
     if (!(d_mask(i) & groupbit)) return;
     const int ibody = d_body(i);

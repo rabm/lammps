@@ -60,6 +60,7 @@ template <class DeviceType> class FixRigidLSDEMKokkos : public FixRigidLSDEM {
  protected:
   // set while the host owns the data during setup
   bool host_phase;
+  bool local_body_state = false;  // ordinary forwards carry positions and velocities only
 
   // number of chunks the nodes of a body are summed in
   int nchunk;
