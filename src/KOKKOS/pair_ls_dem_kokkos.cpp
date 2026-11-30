@@ -31,6 +31,7 @@
 #include "output.h"
 #include "update.h"
 
+#include <Kokkos_BitManipulation.hpp>
 #include <Kokkos_NestedSort.hpp>
 #include <Kokkos_UnorderedMap.hpp>
 #include <algorithm>
@@ -997,6 +998,31 @@ void PairLSDEMKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
    the history views and their row indices in the communication kernels.
 ------------------------------------------------------------------------- */
 
+namespace {
+constexpr int history_group_size = 32;
+// A dense record begins with an int partner ID. Tag the first bitmap outside
+// that range so dense messages can use the original layout at any length.
+constexpr double bitmap_tag = 4294967296.0;
+
+template<class View>
+KOKKOS_INLINE_FUNCTION unsigned history_mask(const View &buf, int group)
+{
+  return static_cast<unsigned>(buf(2*group) - (group == 0 ? bitmap_tag : 0.0));
+}
+
+// Each group has an exactly representable bitmap and an offset (in doubles).
+// A negative result denotes the canonical empty record.
+template<class View>
+KOKKOS_INLINE_FUNCTION int history_offset(const View &buf, int k, int width)
+{
+  const int group = k / history_group_size;
+  const unsigned bit = 1u << (k % history_group_size);
+  const unsigned mask = history_mask(buf,group);
+  if (!(mask & bit)) return -1;
+  return static_cast<int>(buf(2*group+1)) + width*Kokkos::popcount(mask & (bit-1));
+}
+}
+
 template<class DeviceType>
 int PairLSDEMKokkos<DeviceType>::pack_forward_comm_kokkos(
     int n, DAT::tdual_int_1d list, DAT::tdual_double_1d &buffer, int, int *)
@@ -1008,9 +1034,48 @@ int PairLSDEMKokkos<DeviceType>::pack_forward_comm_kokkos(
   auto scalars = kern.d_dvector;
   auto fs1 = kern.d_hist_fs1;
   const int fn1_row = kern.fn1_row, width = comm_forward;
+  bool compact = comm->style == Comm::BRICK && comm->nprocs > 1 && n >= history_group_size;
+  int size = width*n;
+  if (compact) {
+    const int groups = 1 + (n-1)/history_group_size;
+    using Team = Kokkos::TeamPolicy<DeviceType>;
+    Kokkos::parallel_for("ls/dem:history_bitmap", Team(groups,1,history_group_size),
+      KOKKOS_LAMBDA(const typename Team::member_type &team) {
+        const int group = team.league_rank();
+        unsigned mask = 0;
+        Kokkos::parallel_reduce(Kokkos::ThreadVectorRange(team,history_group_size),
+          [&](const int lane, unsigned &sum) {
+            const int k = history_group_size*group+lane;
+            if (k >= n) return;
+            const int i = send(k);
+            // Test the wire values. Preserve residual history and signed zeros
+            // even when the contact partner has already been cleared.
+            uint64_t bits = 0;
+            if (fn1_row >= 0) {
+              bits = Kokkos::bit_cast<uint64_t>(static_cast<double>(scalars(fn1_row,i)));
+              for (int j = 0; j < 3; ++j)
+                bits |= Kokkos::bit_cast<uint64_t>(fs1(i,j));
+            }
+            for (int j = 0; j < 3; ++j)
+              bits |= Kokkos::bit_cast<uint64_t>(normal(i,j)) | Kokkos::bit_cast<uint64_t>(shear(i,j));
+            if (touch(i) != -1 || bits) sum += 1u << lane;
+          }, mask);
+        Kokkos::single(Kokkos::PerThread(team), [&] { buf(2*group) = (group == 0 ? bitmap_tag : 0.0) + mask; });
+      });
+    int active;
+    Kokkos::parallel_scan("ls/dem:history_offsets", Kokkos::RangePolicy<DeviceType>(0,groups),
+      KOKKOS_LAMBDA(int group, int &offset, bool final) {
+        if (final) buf(2*group+1) = 2.0*groups + static_cast<double>(width)*offset;
+        offset += Kokkos::popcount(history_mask(buf,group));
+      }, active);
+    compact = 2*groups < width*(n-active);
+    if (compact) size = 2*groups + width*active;
+  }
   Kokkos::parallel_for("ls/dem:pack_history", Kokkos::RangePolicy<DeviceType>(0,n),
     KOKKOS_LAMBDA(int k) {
-      const int i = send(k), m = width*k;
+      const int m = compact ? history_offset(buf,k,width) : width*k;
+      if (m < 0) return;
+      const int i = send(k);
       buf(m) = touch(i);
       for (int j = 0; j < 3; ++j) {
         buf(m+1+j) = normal(i,j);
@@ -1021,7 +1086,7 @@ int PairLSDEMKokkos<DeviceType>::pack_forward_comm_kokkos(
         for (int j = 0; j < 3; ++j) buf(m+8+j) = fs1(i,j);
       }
     });
-  return width*n;
+  return size;
 }
 
 template<class DeviceType>
@@ -1034,17 +1099,19 @@ void PairLSDEMKokkos<DeviceType>::unpack_forward_comm_kokkos(
   auto scalars = kern.d_dvector;
   auto fs1 = kern.d_hist_fs1;
   const int fn1_row = kern.fn1_row, width = comm_forward;
+  const bool compact = comm->style == Comm::BRICK && comm->nprocs > 1 && n >= history_group_size;
   Kokkos::parallel_for("ls/dem:unpack_history", Kokkos::RangePolicy<DeviceType>(0,n),
     KOKKOS_LAMBDA(int k) {
-      const int i = first+k, m = width*k;
-      touch(i) = static_cast<int>(buf(m));
+      const bool sparse = compact && buf(0) >= bitmap_tag;
+      const int i = first+k, m = sparse ? history_offset(buf,k,width) : width*k;
+      touch(i) = m < 0 ? -1 : static_cast<int>(buf(m));
       for (int j = 0; j < 3; ++j) {
-        normal(i,j) = buf(m+1+j);
-        shear(i,j) = buf(m+4+j);
+        normal(i,j) = m < 0 ? 0.0 : buf(m+1+j);
+        shear(i,j) = m < 0 ? 0.0 : buf(m+4+j);
       }
       if (fn1_row >= 0) {
-        scalars(fn1_row,i) = buf(m+7);
-        for (int j = 0; j < 3; ++j) fs1(i,j) = buf(m+8+j);
+        scalars(fn1_row,i) = m < 0 ? 0.0 : buf(m+7);
+        for (int j = 0; j < 3; ++j) fs1(i,j) = m < 0 ? 0.0 : buf(m+8+j);
       }
     });
 }
