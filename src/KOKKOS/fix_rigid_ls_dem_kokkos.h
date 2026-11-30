@@ -46,6 +46,7 @@ template <class DeviceType> class FixRigidLSDEMKokkos : public FixRigidLSDEM {
 
   void init() override;
   void setup(int) override;
+  void setup_pre_force(int) override;
   void initial_integrate(int) override;
   void pre_neighbor() override;
 
@@ -80,6 +81,7 @@ template <class DeviceType> class FixRigidLSDEMKokkos : public FixRigidLSDEM {
   DAT::tdual_double_2d_lr k_bsum;
   typename AT::t_double_1d d_bpart;
 
+  void set_atom_grain_data() override;
   void set_xv() override;
   void set_v() override;
   void compute_forces_and_torques() override;

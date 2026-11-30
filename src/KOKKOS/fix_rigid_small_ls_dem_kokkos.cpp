@@ -111,7 +111,11 @@ void FixRigidSmallLSDEMKokkos<DeviceType>::setup(int vflag)
 template <class DeviceType>
 void FixRigidSmallLSDEMKokkos<DeviceType>::setup_pre_force(int vflag)
 {
-  pre_force_host(vflag);
+  this->atomKK->sync(Host, NODE_MASK | MASK_MASK);
+  this->k_atom2body.sync_host();
+  host_phase = true;
+  Parent::setup_pre_force(vflag);
+  host_phase = false;
 }
 
 /* ---------------------------------------------------------------------- */

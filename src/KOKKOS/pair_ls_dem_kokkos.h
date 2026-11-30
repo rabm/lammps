@@ -150,6 +150,7 @@ struct PairLSDEMKernelsKokkos {
 
   int nlocal, dimension, vflag_either, vflag_atom, watershed;
   KK_FLOAT maxcutsq, dt;
+  bool history_update;
   int triclinic, xperiodic, yperiodic, zperiodic;
   KK_FLOAT xprd, yprd, zprd, xprd_half, yprd_half, zprd_half, xy, xz, yz;
 

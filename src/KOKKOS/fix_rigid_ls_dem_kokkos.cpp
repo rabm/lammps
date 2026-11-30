@@ -85,6 +85,25 @@ void FixRigidLSDEMKokkos<DeviceType>::init()
 /* ---------------------------------------------------------------------- */
 
 template <class DeviceType>
+void FixRigidLSDEMKokkos<DeviceType>::setup_pre_force(int vflag)
+{
+  if (!quatd2g_flag) atomKK->sync(Host, MASK_MASK | QUAT_MASK);
+  FixRigidLSDEM::setup_pre_force(vflag);
+}
+
+/* ---------------------------------------------------------------------- */
+
+template <class DeviceType>
+void FixRigidLSDEMKokkos<DeviceType>::set_atom_grain_data()
+{
+  // The compact atom message relies on this copy to refresh ghost nodes too.
+  upload_bodies();
+  copy_bodies_to_nodes();
+}
+
+/* ---------------------------------------------------------------------- */
+
+template <class DeviceType>
 void FixRigidLSDEMKokkos<DeviceType>::setup(int vflag)
 {
   if (extended)

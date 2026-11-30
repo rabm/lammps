@@ -869,6 +869,7 @@ void PairLSDEMKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
   kern.dimension = domain->dimension;
   kern.maxcutsq = maxcut * maxcut;
   kern.dt = update->dt;
+  kern.history_update = (update->setupflag == 0);
   kern.vflag_either = vflag_either;
   kern.vflag_atom = vflag_atom;
   kern.watershed = watershed_flag;
@@ -1504,7 +1505,7 @@ void PairLSDEMKernelsKokkos<DeviceType>::contact(int i, int j, int calc_force_of
   const int partner_body = calc_force_of_i_on_j ? bid(j) : bid(i);
 
   if (u <= 0) {
-    if (d_ivector(touch_row, ni) == partner_body) {
+    if (history_update && d_ivector(touch_row, ni) == partner_body) {
       d_ivector(touch_row, ni) = -1;
       d_hist_fs(ni, 0) = 0.0;
       d_hist_fs(ni, 1) = 0.0;
@@ -1550,8 +1551,9 @@ void PairLSDEMKernelsKokkos<DeviceType>::contact(int i, int j, int calc_force_of
   if (p.etan > 0.0) fn_mag += p.etan * v_rel_n_mag;
 
   if (p.etan1 > 0.0) {
-    d_dvector(fn1_row, ni) = p.decayn1 * d_dvector(fn1_row, ni) +
-      p.etan1 * (1.0 - p.decayn1) * v_rel_n_mag;
+    if (history_update)
+      d_dvector(fn1_row, ni) = p.decayn1 * d_dvector(fn1_row, ni) +
+        p.etan1 * (1.0 - p.decayn1) * v_rel_n_mag;
     fn_mag += d_dvector(fn1_row, ni);
   }
 
@@ -1563,8 +1565,9 @@ void PairLSDEMKernelsKokkos<DeviceType>::contact(int i, int j, int calc_force_of
 
   // tangential stress
 
-  if (d_ivector(touch_row, ni) == -1) d_ivector(touch_row, ni) = partner_body;
-  if (d_ivector(touch_row, ni) != partner_body) {
+  if (d_ivector(touch_row, ni) == -1) {
+    if (history_update) d_ivector(touch_row, ni) = partner_body;
+  } else if (d_ivector(touch_row, ni) != partner_body) {
     Kokkos::atomic_add(&flag(1), 1);
     if (Kokkos::atomic_fetch_add(&flag(2), 1) == 0) {
       flag_tag(1) = calc_force_of_i_on_j ? tag(i) : tag(j);
@@ -1580,6 +1583,10 @@ void PairLSDEMKernelsKokkos<DeviceType>::contact(int i, int j, int calc_force_of
   normal_old[0] = hsign * d_hist_n(ni, 0);
   normal_old[1] = hsign * d_hist_n(ni, 1);
   normal_old[2] = hsign * d_hist_n(ni, 2);
+
+  double fs1_tmp[3];
+  if (p.etat1 > 0.0)
+    for (int c = 0; c < 3; ++c) fs1_tmp[c] = d_hist_fs1(ni,c);
 
   // rotation of the contact plane by the tilt and spin of the normal
 
@@ -1616,7 +1623,7 @@ void PairLSDEMKernelsKokkos<DeviceType>::contact(int i, int j, int calc_force_of
           traction[c] = traction[c] * costheta + term1[c] + k[c] * term2;
       };
       rotate(fs_tmp);
-      if (p.etat1 > 0.0) rotate(&d_hist_fs1(ni,0));
+      if (p.etat1 > 0.0) rotate(fs1_tmp);
     }
   }
 
@@ -1644,7 +1651,7 @@ void PairLSDEMKernelsKokkos<DeviceType>::contact(int i, int j, int calc_force_of
     tangent[2] = fs_tmp[2] * v_rel_t_mag_inv;
   }
 
-  const KK_FLOAT shear_incr = p.kt * v_rel_t_mag * dt;
+  const KK_FLOAT shear_incr = history_update ? p.kt * v_rel_t_mag * dt : 0.0;
 
   fs_tmp[0] -= shear_incr * tangent[0];
   fs_tmp[1] -= shear_incr * tangent[1];
@@ -1663,12 +1670,14 @@ void PairLSDEMKernelsKokkos<DeviceType>::contact(int i, int j, int calc_force_of
     fs_tmp[2] = fs_mag * (fs_tmp[2] / fs_mag_trial);
   }
 
-  d_hist_fs(ni, 0) = hsign * fs_tmp[0];
-  d_hist_fs(ni, 1) = hsign * fs_tmp[1];
-  d_hist_fs(ni, 2) = hsign * fs_tmp[2];
-  d_hist_n(ni, 0) = hsign * normal[0];
-  d_hist_n(ni, 1) = hsign * normal[1];
-  d_hist_n(ni, 2) = hsign * normal[2];
+  if (history_update) {
+    d_hist_fs(ni, 0) = hsign * fs_tmp[0];
+    d_hist_fs(ni, 1) = hsign * fs_tmp[1];
+    d_hist_fs(ni, 2) = hsign * fs_tmp[2];
+    d_hist_n(ni, 0) = hsign * normal[0];
+    d_hist_n(ni, 1) = hsign * normal[1];
+    d_hist_n(ni, 2) = hsign * normal[2];
+  }
 
   KK_FLOAT fs_mag_add = 0.0;
   if (p.etat > 0) fs_mag_add += p.etat * v_rel_t_mag;
@@ -1676,8 +1685,11 @@ void PairLSDEMKernelsKokkos<DeviceType>::contact(int i, int j, int calc_force_of
   if (p.etat1 > 0.0) {
     const KK_FLOAT signed_drive = hsign * p.etat1 * (1.0 - p.decayt1);
     for (int c = 0; c < 3; ++c) {
-      d_hist_fs1(ni,c) = p.decayt1 * d_hist_fs1(ni,c) - signed_drive * v_rel_t[c];
-      fs_tmp[c] += hsign * d_hist_fs1(ni,c);
+      if (history_update) {
+        fs1_tmp[c] = p.decayt1 * fs1_tmp[c] - signed_drive * v_rel_t[c];
+        d_hist_fs1(ni,c) = fs1_tmp[c];
+      }
+      fs_tmp[c] += hsign * fs1_tmp[c];
     }
   }
 
