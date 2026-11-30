@@ -246,6 +246,7 @@ class PairLSDEMKokkos : public PairLSDEM, public KokkosBase {
   std::unordered_map<const void *, std::pair<bigint, int>> ggrid_offset;
   std::vector<double> h_ggrid;
   std::vector<int> h_gwkey;
+  size_t previous_distributed_bins = 0;
 
   // work arrays of build_segments(): grain offset and candidate flag of each atom
 

@@ -661,6 +661,11 @@ void PairLSDEMKokkos<DeviceType>::build_segments()
         h_goff[a] = it->second.first;
         h_gnws[a] = it->second.second;
       } else {
+        // Size the temporary arrays from the previous rebuild on this rank.
+        if (h_dwkey.empty() && previous_distributed_bins) {
+          h_dwkey.reserve(previous_distributed_bins);
+          h_dgrid.reserve(previous_distributed_bins);
+        }
         h_goff[a] = h_dgrid.size();
         h_gnws[a] = add_ws(h_dwkey, h_dgrid);
       }
@@ -680,6 +685,7 @@ void PairLSDEMKokkos<DeviceType>::build_segments()
     }
   }
 
+  previous_distributed_bins = h_dwkey.size();
   upload(kern.gstyle, h_gstyle, "pair:gstyle");
   upload(kern.gngrid, h_gngrid, "pair:gngrid");
   upload(kern.gmin, h_gmin, "pair:gmin");
