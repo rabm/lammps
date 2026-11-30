@@ -35,6 +35,8 @@ namespace LSDEMExtra {
     double grid_min[3];       // lower corner of the grid in the grain frame
     double stride;            // grid spacing
     double scale;             // scale factor for the values of a shared grid
+    const char *ws_file;      // source of a distributed watershed
+    int ws_node;              // node index in that watershed
     const double *values;     // grid values
     int nvalues;              // number of grid values
     const std::unordered_map<int, double> *ws_table;     // watershed bins owned by the node

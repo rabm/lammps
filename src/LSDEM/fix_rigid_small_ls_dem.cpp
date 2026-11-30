@@ -2915,6 +2915,8 @@ void FixRigidSmallLSDEMT<Base>::get_grid_info(int j, GridInfo &g)
       g.grid_min[k] = bodyLS[jbody].grid_min[k];
     }
     if (bodyLS[jbody].style == DISTRIBUTED) {
+      g.ws_node = node_index[j];
+      g.ws_file = id_to_gridfile.at(bodyLS[jbody].file_id).c_str();
       g.ws_table = &dist_ws_tables[j];
       g.ws_buffer = &dist_ws_buffers[j];
     } else {

@@ -1796,6 +1796,8 @@ void FixRigidLSDEM::get_grid_info(int j, GridInfo &g)
       g.grid_min[k] = grid_min[jbody][k];
     }
     if (grid_style[jbody] == DISTRIBUTED) {
+      g.ws_node = node_index[j];
+      g.ws_file = gridfiles[jbody];
       g.ws_table = &dist_ws_tables[j];
       g.ws_buffer = &dist_ws_buffers[j];
     } else {

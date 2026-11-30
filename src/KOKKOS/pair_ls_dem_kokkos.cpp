@@ -169,6 +169,7 @@ void PairLSDEMKokkos<DeviceType>::setup()
   // the grids may be recreated in each setup, so copy them again at the next reneighboring
 
   ggrid_offset.clear();
+  distributed_offsets.clear();
   h_ggrid.clear();
   h_gwkey.clear();
 }
@@ -631,15 +632,22 @@ void PairLSDEMKokkos<DeviceType>::build_segments()
     return static_cast<int>(keys.size() - begin);
   };
 
+  auto get_grid = [&](int a) {
+    if (binfo[a].grp == 2)
+      fix_rigid->get_grid_info(a, g);
+    else
+      fix_rigid_small->get_grid_info(a, g);
+  };
+  auto watershed_node = [&](int a) -> WatershedNode {
+    return {binfo[a].grp, g.ws_file, g.ws_node};
+  };
+  std::vector<int> distributed, sort_nodes;
+  bool repack = false;
   for (int a = 0; a < ntotal; a++) {
     const BodyInfo &b = binfo[a];
     if (!h_partner(a) || (b.bidx < 0) || (b.grp == 0)) continue;
 
-    if (b.grp == 2)
-      fix_rigid->get_grid_info(a, g);
-    else
-      fix_rigid_small->get_grid_info(a, g);
-
+    get_grid(a);
     h_gstyle[a] = g.global;
     h_gstride[a] = g.stride;
     h_gscale[a] = g.scale;
@@ -660,14 +668,13 @@ void PairLSDEMKokkos<DeviceType>::build_segments()
         }
         h_goff[a] = it->second.first;
         h_gnws[a] = it->second.second;
-      } else {
-        // Size the temporary arrays from the previous rebuild on this rank.
-        if (h_dwkey.empty() && previous_distributed_bins) {
-          h_dwkey.reserve(previous_distributed_bins);
-          h_dgrid.reserve(previous_distributed_bins);
+      } else if (!g.ws_table->empty() || !g.ws_buffer->empty()) {
+        distributed.push_back(a);
+        if (!repack) {
+          auto it = distributed_offsets.find(watershed_node(a));
+          if (it == distributed_offsets.end()) repack = true;
+          else std::tie(h_goff[a], h_gnws[a]) = it->second;
         }
-        h_goff[a] = h_dgrid.size();
-        h_gnws[a] = add_ws(h_dwkey, h_dgrid);
       }
       continue;
     }
@@ -685,7 +692,28 @@ void PairLSDEMKokkos<DeviceType>::build_segments()
     }
   }
 
-  previous_distributed_bins = h_dwkey.size();
+  // A miss replaces the rank's packed ranges with just the currently needed nodes.
+  // Identical watersheds share one sorted device range.
+  if (repack) {
+    distributed_offsets.clear();
+    h_dwkey.reserve(previous_distributed_bins);
+    h_dgrid.reserve(previous_distributed_bins);
+    for (int a : distributed) {
+      get_grid(a);
+      if (g.ws_node >= 0) {
+        auto [it, inserted] = distributed_offsets.try_emplace(watershed_node(a),
+            h_dwkey.size(), g.ws_table->size() + g.ws_buffer->size());
+        std::tie(h_goff[a], h_gnws[a]) = it->second;
+        if (!inserted) continue;
+      } else {
+        h_goff[a] = h_dwkey.size();
+        h_gnws[a] = g.ws_table->size() + g.ws_buffer->size();
+      }
+      add_ws(h_dwkey, h_dgrid);
+      if (separate_device && h_gnws[a] > 1) sort_nodes.push_back(a);
+    }
+    previous_distributed_bins = h_dwkey.size();
+  }
   upload(kern.gstyle, h_gstyle, "pair:gstyle");
   upload(kern.gngrid, h_gngrid, "pair:gngrid");
   upload(kern.gmin, h_gmin, "pair:gmin");
@@ -698,17 +726,16 @@ void PairLSDEMKokkos<DeviceType>::build_segments()
     upload(kern.gnws, h_gnws, "pair:gnws");
     upload(kern.dwkey, h_dwkey, "pair:dwkey");
     if (newglobal || (kern.gwkey.extent(0) == 0)) upload(kern.gwkey, h_gwkey, "pair:gwkey");
-    if (separate_device && !h_dwkey.empty()) {
-      // Each distributed node has its own contiguous range of bins.
+    if (!sort_nodes.empty()) {
+      IView nodes;
+      upload(nodes, sort_nodes, "pair:ws_sort_nodes");
       const auto counts = kern.gnws;
       const auto offsets = kern.goff;
-      const auto styles = kern.gstyle;
       const auto keys = kern.dwkey;
       const auto values = kern.dgrid;
-      Kokkos::parallel_for("ls/dem:sort_watershed_bins", Team(ntotal, Kokkos::AUTO),
+      Kokkos::parallel_for("ls/dem:sort_watershed_bins", Team(sort_nodes.size(), Kokkos::AUTO),
         KOKKOS_LAMBDA(const TeamMember &t) {
-          const int a = t.league_rank();
-          if (styles(a) != 0 || counts(a) < 2) return;
+          const int a = nodes(t.league_rank());
           auto range = Kokkos::make_pair(offsets(a), offsets(a) + counts(a));
           Kokkos::Experimental::sort_by_key_team(t, Kokkos::subview(keys, range),
                                                  Kokkos::subview(values, range));

@@ -28,6 +28,9 @@ PairStyle(ls/dem/kk/host,PairLSDEMKokkos<LMPHostType>);
 #include "kokkos_type.h"
 #include "kokkos_base.h"
 
+#include <map>
+#include <string_view>
+#include <tuple>
 #include <unordered_map>
 
 namespace LAMMPS_NS {
@@ -246,6 +249,9 @@ class PairLSDEMKokkos : public PairLSDEM, public KokkosBase {
   std::unordered_map<const void *, std::pair<bigint, int>> ggrid_offset;
   std::vector<double> h_ggrid;
   std::vector<int> h_gwkey;
+  // The rigid fix partitions a grid file once, using a representative grain.
+  using WatershedNode = std::tuple<int, std::string_view, int>;
+  std::map<WatershedNode, std::pair<bigint, int>> distributed_offsets;
   size_t previous_distributed_bins = 0;
 
   // work arrays of build_segments(): grain offset and candidate flag of each atom
