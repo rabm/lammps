@@ -1848,7 +1848,7 @@ int FixRigidSmallLSDEM::pack_watershed_chunk(int n, int *list, double *buf)
 
     const auto &flat = ws_flat[j];
     buf[m++] = (double) ws_ntable[j];
-    buf[m++] = (double) (flat.size() - ws_ntable[j]);
+    buf[m++] = (double) flat.size();  // a relaying ghost may have only the first chunk
     const std::size_t hi = MIN(lo + ws_chunk_size, flat.size());
     for (std::size_t k = lo; k < hi; k++) {
       buf[m++] = ubuf(flat[k].first).d;
@@ -1873,14 +1873,14 @@ void FixRigidSmallLSDEM::unpack_watershed_chunk(int n, int first, double *buf)
     if (atom_grid_style[i] != DISTRIBUTED) continue;
 
     const std::size_t n_table = (std::size_t) buf[m++];
-    const std::size_t n_buffer = (std::size_t) buf[m++];
+    const std::size_t available = (std::size_t) buf[m++];
     if (ws_chunk == 0) {
       dist_ws_tables[i].clear();
       dist_ws_buffers[i].clear();
       ws_flat[i].clear();
       ws_ntable[i] = n_table;
     }
-    const std::size_t hi = MIN(lo + ws_chunk_size, n_table + n_buffer);
+    const std::size_t hi = MIN(lo + ws_chunk_size, available);
     for (std::size_t k = lo; k < hi; k++) {
       const int bin = (int) ubuf(buf[m++]).i;
       const double value = buf[m++];
