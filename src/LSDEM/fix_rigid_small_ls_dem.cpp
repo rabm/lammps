@@ -68,6 +68,21 @@ static constexpr int RECOMMENDED_MAX_NGRID = 1000; // For local node grid, 10x10
 // Todo: can create_atoms be used twice with two run commands?
 // Todo: trim comment information after debugging
 
+// On one rank a periodic ghost shares the immutable watershed bins of its owned atom.
+static bool local_watersheds(const Atom *atom, const Comm *comm)
+{
+  return comm->nprocs == 1 && atom->map_style != Atom::MAP_NONE;
+}
+
+static int watershed_slot(Atom *atom, const Comm *comm, Error *error, int j)
+{
+  if (j < atom->nlocal || !local_watersheds(atom, comm)) return j;
+  const int local = atom->map(atom->tag[j]);
+  if (local < 0 || local >= atom->nlocal)
+    error->one(FLERR, "Missing owned watershed for periodic ghost");
+  return local;
+}
+
 /* ---------------------------------------------------------------------- */
 
 template <class Base>
@@ -1844,6 +1859,7 @@ int FixRigidSmallLSDEMT<Base>::pack_watershed(int n, int *list, double *buf)
     buf[m++] = ubuf(atom_grid_style[j]).d;
 
     if (atom_grid_style[j] == DISTRIBUTED) {
+      if (local_watersheds(atom, comm)) continue;
 
       buf[m++] = (double) (dist_ws_tables[j].size());
       for (auto bin_pair : dist_ws_tables[j]) {
@@ -1955,6 +1971,7 @@ int FixRigidSmallLSDEMT<Base>::unpack_watershed(int n, int first, double *buf)
     node_index[i] = (int) ubuf(buf[m++]).i;
     atom_grid_style[i] = (int) ubuf(buf[m++]).i;
     if (atom_grid_style[i] == DISTRIBUTED) {
+      if (local_watersheds(atom, comm)) continue;
       m += LSDEMExtra::unpack_watershed_bins(&buf[m], dist_ws_tables[i]);
       m += LSDEMExtra::unpack_watershed_bins(&buf[m], dist_ws_buffers[i]);
     }
@@ -2791,7 +2808,8 @@ int FixRigidSmallLSDEMT<Base>::check_watershed_bin(int currentbin, int j)
 {
   int jbody = atom2body[j];
   if (bodyLS[jbody].style == DISTRIBUTED ) {
-    if (dist_ws_tables[j].find(currentbin) != dist_ws_tables[j].end())
+    const int slot = watershed_slot(atom, comm, error, j);
+    if (dist_ws_tables[slot].find(currentbin) != dist_ws_tables[slot].end())
       return 1;
   } else {
     int gj = bodyLS[jbody].grid_index;
@@ -2825,8 +2843,9 @@ double FixRigidSmallLSDEMT<Base>::get_ls_value_watershed(int i, int j, int curre
   std::unordered_map<int, double> *mybuffer;
 
   if (bodyLS[jbody].style == DISTRIBUTED) {
-    mytable = &dist_ws_tables[j];
-    mybuffer = &dist_ws_buffers[j];
+    const int slot = watershed_slot(atom, comm, error, j);
+    mytable = &dist_ws_tables[slot];
+    mybuffer = &dist_ws_buffers[slot];
   } else {
     int gj = bodyLS[jbody].grid_index;
     int ni_j = node_index[j];
@@ -2917,8 +2936,9 @@ void FixRigidSmallLSDEMT<Base>::get_grid_info(int j, GridInfo &g)
     if (bodyLS[jbody].style == DISTRIBUTED) {
       g.ws_node = node_index[j];
       g.ws_file = id_to_gridfile.at(bodyLS[jbody].file_id).c_str();
-      g.ws_table = &dist_ws_tables[j];
-      g.ws_buffer = &dist_ws_buffers[j];
+      const int slot = watershed_slot(atom, comm, error, j);
+      g.ws_table = &dist_ws_tables[slot];
+      g.ws_buffer = &dist_ws_buffers[slot];
     } else {
       g.ws_table = &global_ws_tables[bodyLS[jbody].grid_index][node_index[j]];
       g.ws_buffer = &global_ws_buffers[bodyLS[jbody].grid_index][node_index[j]];
