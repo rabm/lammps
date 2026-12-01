@@ -1191,20 +1191,8 @@ int FixRigidLSDEM::unpack_border(int n, int first, double *buf)
       if (flag == 0) continue; // no grid info for this atom
 
       if (storage_mode == WATERSHED) {
-        std::size_t n_table = (std::size_t) buf[m++];
-        dist_ws_tables[i].clear();
-        for (k = 0; k < n_table; k++) {
-          int bin = ubuf(buf[m++]).i;
-          double value = buf[m++];
-          dist_ws_tables[i].insert(std::make_pair(bin, value));
-        }
-        std::size_t n_buffer = (std::size_t) buf[m++];
-        dist_ws_buffers[i].clear();
-        for (k = 0; k < n_buffer; k++) {
-          int bin = ubuf(buf[m++]).i;
-          double value = buf[m++];
-          dist_ws_buffers[i].insert(std::make_pair(bin, value));
-        }
+        m += LSDEMExtra::unpack_watershed_bins(&buf[m], dist_ws_tables[i]);
+        m += LSDEMExtra::unpack_watershed_bins(&buf[m], dist_ws_buffers[i]);
       } else {
         for (k = 0; k < nmax_distributed; k++) dist_grid_values[i][k] = buf[m++];
         dist_grid_min[i][0] = buf[m++];

@@ -1913,7 +1913,6 @@ int FixRigidSmallLSDEM::unpack_border(int n, int first, double *buf)
 int FixRigidSmallLSDEM::unpack_watershed(int n, int first, double *buf)
 {
   int i, last;
-  std::size_t k;
 
   int m = 0;
   last = first + n;
@@ -1922,20 +1921,8 @@ int FixRigidSmallLSDEM::unpack_watershed(int n, int first, double *buf)
     node_index[i] = (int) ubuf(buf[m++]).i;
     atom_grid_style[i] = (int) ubuf(buf[m++]).i;
     if (atom_grid_style[i] == DISTRIBUTED) {
-      std::size_t n_table = (std::size_t) buf[m++];
-      dist_ws_tables[i].clear();
-      for (k = 0; k < n_table; k++) {
-        int bin = ubuf(buf[m++]).i;
-        double value = buf[m++];
-        dist_ws_tables[i].insert(std::make_pair(bin, value));
-      }
-      std::size_t n_buffer = (std::size_t) buf[m++];
-      dist_ws_buffers[i].clear();
-      for (k = 0; k < n_buffer; k++) {
-        int bin = ubuf(buf[m++]).i;
-        double value = buf[m++];
-        dist_ws_buffers[i].insert(std::make_pair(bin, value));
-      }
+      m += LSDEMExtra::unpack_watershed_bins(&buf[m], dist_ws_tables[i]);
+      m += LSDEMExtra::unpack_watershed_bins(&buf[m], dist_ws_buffers[i]);
     }
   }
 

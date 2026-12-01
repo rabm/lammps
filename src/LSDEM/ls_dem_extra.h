@@ -26,6 +26,7 @@ namespace LSDEMExtra {
     return (dimension == 2) ? 1.4142135623730951 : 1.7320508075688772;
   }
 
+  int unpack_watershed_bins(const double *, std::unordered_map<int, double> &);
   double smeared_heaviside_step(double);
   double compute_volume(int, int *, double, double *, double);
   double compute_surface_area(int, int *, double, double *);

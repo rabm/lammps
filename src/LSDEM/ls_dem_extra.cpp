@@ -33,6 +33,28 @@ static constexpr double EPSILON_INERTIA = 1.0e-3; // 0.1%
 
 namespace LSDEMExtra {
 
+// Border records come from a map, so each key occurs exactly once. Ghost
+// slots often keep the same bins across rebuilds, even if their values change.
+int unpack_watershed_bins(const double *buf, std::unordered_map<int, double> &bins)
+{
+  const int count = static_cast<int>(buf[0]);
+  if (bins.size() == static_cast<std::size_t>(count)) {
+    int k = 0;
+    for (; k < count; k++) {
+      auto it = bins.find(ubuf(buf[1 + 2*k]).i);
+      if (it == bins.end()) break;
+      it->second = buf[2 + 2*k];
+    }
+    if (k == count) return 1 + 2*count;
+  }
+  bins.clear();
+  for (int k = 0; k < count; k++)
+    bins.emplace(static_cast<int>(ubuf(buf[1 + 2*k]).i), buf[2 + 2*k]);
+  return 1 + 2*count;
+}
+
+/* ---------------------------------------------------------------------- */
+
 double smeared_heaviside_step(double x)
 {
   // A function that smoothly transition from 0 to 1 when x goes from -1 to 1.
