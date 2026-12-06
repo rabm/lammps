@@ -1137,13 +1137,21 @@ void PairLSDEM::process_contact(int i, int j, int calc_force_of_i_on_j, int tmp_
 
 /* ----------------------------------------------------------------------
    return true if the nodes of atom i's grain should probe the level set of atom j's grain
-   use the smaller grain, if volumes are tied use the direction between the grain centers
-     since molecule IDs/tags can be assigned in a decomposition-dependent order
+   use the smaller grain, if volumes are tied use the grain with the lower body ID
+     body IDs do not change during a run, unlike the direction between the grain centers,
+     which can flip for nearly aligned grains (e.g. stacked ones) and with it the contact
+     from the nodes of one grain to those of the other, causing a jump of the force
+   the direction between the centers is only used if the body IDs are the same as well
 ------------------------------------------------------------------------- */
 
 bool PairLSDEM::use_nodes_of_i(int i, int j, double ivol, double jvol) const
 {
   if (ivol != jvol) return ivol < jvol;
+
+  const BodyInfo &bi = binfo[i];
+  const BodyInfo &bj = binfo[j];
+  if (bi.off != bj.off) return bi.off < bj.off;
+  if (bi.bID != bj.bID) return bi.bID < bj.bID;
 
   double **xcom = atom->xcom;
   double del[3];
