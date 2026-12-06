@@ -180,6 +180,8 @@ class FixRigidSmallLSDEM : public FixRigidSmall {
   void compute_grain_properties(int, int *, double *, double, double *);
   void read_infile(int);
   void set_atom_grain_data();
+  void restart_body_velocities();
+  std::vector<double> velfit;    // per-body node sums to recover vcm, omega after restart
   void read_gridfile(int, std::string, double *);
   void grow_body_ls();
   void reset_atom2body_ghost();

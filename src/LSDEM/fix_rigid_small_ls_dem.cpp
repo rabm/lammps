@@ -53,7 +53,8 @@ using namespace LSDEMExtra;
 enum {GLOBAL, DISTRIBUTED};
 enum {ARRAY, WATERSHED};
 enum {PARENT, FULL_BODY_LS, INITIAL_LS, PROCESS_GS, PREFORCE_LS, SUBGRID_LS, WATERSHED_LS};
-enum {RPARENT, RTAGMIN};
+enum {RPARENT, RTAGMIN, RVELFIT};
+static constexpr int NVELFIT = 16;
 
 static constexpr double EPSILON_VOL_DIFF = 1.0e-6; // 0.0001%
 static constexpr int MAX_ITERATIONS = 100; // For surface area integration
@@ -405,6 +406,11 @@ void FixRigidSmallLSDEM::setup_pre_neighbor()
 
   if (!ls_read_flag) {
     // extra calculations using values from parent
+
+    // after a restart, the node velocities are rigid motions of the bodies, but the
+    //   nodes do not carry the mass and inertia of the bodies, so FixRigidSmall's sums of
+    //   node momenta give wrong vcm and angmom; recover them kinematically instead
+    if (!inpfile && restart_vel_flag) restart_body_velocities();
 
     int iatom;
     double quat_conj[4];
@@ -1520,6 +1526,94 @@ void FixRigidSmallLSDEM::set_arrays(int i)
 }
 
 /* ----------------------------------------------------------------------
+   recover vcm and angmom of each body from the node velocities after a restart
+   node velocities are v_i = vcm + omega x r_i, the least-squares fit is exact
+   per body sums: node mass M, M*v, M*r, M r x v, node inertia J = sum m (r.r I - r r)
+------------------------------------------------------------------------- */
+
+void FixRigidSmallLSDEM::restart_body_velocities()
+{
+  double **x = atom->x;
+  double **v = atom->v;
+  double *rmass = atom->rmass;
+  double *mass = atom->mass;
+  int *type = atom->type;
+  int nlocal = atom->nlocal;
+  double unwrap[3], r[3];
+
+  velfit.assign((std::size_t) NVELFIT * (nlocal_body + nghost_body), 0.0);
+
+  for (int i = 0; i < nlocal; i++) {
+    if (atom2body[i] < 0) continue;
+    Body *b = &body[atom2body[i]];
+    double *s = &velfit[(std::size_t) NVELFIT * atom2body[i]];
+    const double m = rmass ? rmass[i] : mass[type[i]];
+    domain->unmap(x[i], xcmimage[i], unwrap);
+    MathExtra::sub3(unwrap, b->xcm, r);
+    s[0] += m;
+    for (int k = 0; k < 3; k++) {
+      s[1 + k] += m * v[i][k];
+      s[4 + k] += m * r[k];
+    }
+    s[7] += m * (r[1] * v[i][2] - r[2] * v[i][1]);
+    s[8] += m * (r[2] * v[i][0] - r[0] * v[i][2]);
+    s[9] += m * (r[0] * v[i][1] - r[1] * v[i][0]);
+    const double rr = MathExtra::lensq3(r);
+    s[10] += m * (rr - r[0] * r[0]);
+    s[11] += m * (rr - r[1] * r[1]);
+    s[12] += m * (rr - r[2] * r[2]);
+    s[13] -= m * r[1] * r[2];
+    s[14] -= m * r[0] * r[2];
+    s[15] -= m * r[0] * r[1];
+  }
+
+  commflag_rev_ls = RVELFIT;
+  comm->reverse_comm(this, NVELFIT);
+  commflag_rev_ls = RPARENT;
+
+  for (int ibody = 0; ibody < nlocal_body; ibody++) {
+    Body *b = &body[ibody];
+    const double *s = &velfit[(std::size_t) NVELFIT * ibody];
+    const double mtot = s[0];
+    if (mtot <= 0.0) continue;
+    const double *p = &s[1], *c = &s[4], *l = &s[7];
+
+    // (J - (c.c I - c c)/M) omega = L - c x P / M
+    double a[3][3], rhs[3], cxp[3], omega[3], vcm[3], wxc[3];
+    const double cc = MathExtra::lensq3(c);
+    a[0][0] = s[10]; a[1][1] = s[11]; a[2][2] = s[12];
+    a[1][2] = a[2][1] = s[13];
+    a[0][2] = a[2][0] = s[14];
+    a[0][1] = a[1][0] = s[15];
+    for (int j = 0; j < 3; j++)
+      for (int k = 0; k < 3; k++)
+        a[j][k] -= ((j == k ? cc : 0.0) - c[j] * c[k]) / mtot;
+    MathExtra::cross3(c, p, cxp);
+    for (int k = 0; k < 3; k++) rhs[k] = l[k] - cxp[k] / mtot;
+
+    const double det = MathExtra::det3(a);
+    if (fabs(det) <= 1.0e-12 * fabs(a[0][0] * a[1][1] * a[2][2])) {
+      // degenerate node layout (e.g. collinear nodes), keep FixRigidSmall's estimate
+      continue;
+    }
+    double ainv[3][3];
+    MathExtra::invert3(a, ainv);
+    MathExtra::matvec(ainv, rhs, omega);
+
+    MathExtra::cross3(omega, c, wxc);
+    for (int k = 0; k < 3; k++) vcm[k] = (p[k] - wxc[k]) / mtot;
+
+    MathExtra::copy3(vcm, b->vcm);
+    MathExtra::copy3(omega, b->omega);
+    MathExtra::omega_to_angmom(omega, b->ex_space, b->ey_space, b->ez_space, b->inertia,
+                               b->angmom);
+  }
+
+  velfit.clear();
+  velfit.shrink_to_fit();
+}
+
+/* ----------------------------------------------------------------------
    pack global state of the fix into restart file:
    the atom velocities in the restart file are those of their bodies
 ------------------------------------------------------------------------- */
@@ -2212,6 +2306,16 @@ int FixRigidSmallLSDEM::pack_reverse_comm(int n, int first, double *buf)
     }
     return m;
   }
+
+  if (commflag_rev_ls == RVELFIT) {
+    int m = 0;
+    for (int i = first; i < first + n; i++) {
+      if (bodyown[i] < 0) continue;
+      const double *s = &velfit[(std::size_t) NVELFIT * bodyown[i]];
+      for (int k = 0; k < NVELFIT; k++) buf[m++] = s[k];
+    }
+    return m;
+  }
   return 0;
 }
 
@@ -2233,6 +2337,16 @@ void FixRigidSmallLSDEM::unpack_reverse_comm(int n, int *list, double *buf)
       if (bodyown[j] < 0) continue;
       tagcomm = (tagint) ubuf(buf[m++]).i;
       bodyLS[bodyown[j]].tagmin = MIN(bodyLS[bodyown[j]].tagmin, tagcomm);
+    }
+  }
+
+  if (commflag_rev_ls == RVELFIT) {
+    int m = 0;
+    for (int i = 0; i < n; i++) {
+      const int j = list[i];
+      if (bodyown[j] < 0) continue;
+      double *s = &velfit[(std::size_t) NVELFIT * bodyown[j]];
+      for (int k = 0; k < NVELFIT; k++) s[k] += buf[m++];
     }
   }
 }
